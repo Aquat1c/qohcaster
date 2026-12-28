@@ -40,6 +40,8 @@ struct CoreConfig {
     uint32_t pingIntervalMs = 1000;
     uint32_t disconnectResendMs = 100;
     uint32_t livenessTimeoutMs = 10000;
+    uint32_t handshakeTimeoutMs = 10000;
+    uint32_t portFollowSilenceMs = 1500;
     uint32_t maxPastFrames = 1023;
     uint32_t maxFutureFrames = 120;
 };
@@ -207,6 +209,11 @@ public:
                              size_t length,
                              uint64_t nowMs);
 
+    bool followPeerPort(const Endpoint& source,
+                        const uint8_t* bytes,
+                        size_t length,
+                        uint64_t nowMs);
+
     std::vector<OutboundDatagram> pollOutbound(uint64_t nowMs);
 
     bool isEstablished() const { return _established; }
@@ -264,6 +271,7 @@ private:
     Endpoint _peer{};
     bool _peerLocked = false;
     bool _established = false;
+    bool _peerConfirmed = false;
     bool _pollClockStarted = false;
     uint64_t _firstPollMs = 0;
     uint64_t _lastValidReceiveMs = 0;
@@ -309,7 +317,9 @@ private:
     uint64_t _lastInputSendMs = 0;
     bool _sentHello = false;
     uint64_t _lastHelloSendMs = 0;
-    bool _helloAckPending = false;
+    static constexpr size_t kMaxHelloAckTargets = 4;
+    std::array<Endpoint, kMaxHelloAckTargets> _helloAckTargets{};
+    size_t _helloAckTargetCount = 0;
 
     bool _hasLocalReady = false;
     wire::ReadyPayload _localReady{};

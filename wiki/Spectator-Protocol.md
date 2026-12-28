@@ -30,8 +30,9 @@ Files: [SpectatorProtocol.h](../src/spectator/SpectatorProtocol.h), [SpectatorPr
 
 ### Versions
 
-- Version 5 is current. Hello defines the join-latest flag (`kHelloFlagJoinLatest`) for both initial `--latest` joins (record 0) and on-demand mid-session jump requests from the viewer's current playback record. Reject adds `UnknownViewer`, and `JumpPlan` (type 15) carries the zero-foreign-RAM jump descriptor (with `kJumpPlanFlagMoreRosterSegments` when a return to character select follows the target match) used to enter the latest game in a roster segment without replaying earlier matches. Version 4 datagrams remain decodable for backwards-compatible full-replay viewers.
-- Version 4 introduced the complete, immutable compatibility identity (executable plus deterministic content) on Hello and GameStart.
+- Version 6 is current. `JumpPlan` also names the target's characters, colors, session wins and load seed, and can lead into a match with other characters (`kJumpPlanFlagCrossRosterDirect`).
+- Version 5 datagrams are still decoded. A version 5 `JumpPlan` has none of those fields. Hello defines the join-latest flag (`kHelloFlagJoinLatest`) for both initial `--latest` joins (record 0) and on-demand mid-session jump requests from the viewer's current playback record. Reject adds `UnknownViewer`, and `JumpPlan` (type 15) carries the zero-foreign-RAM jump descriptor used to enter the latest game without replaying earlier matches.
+- Version 4 is no longer decoded. It introduced the complete, immutable compatibility identity (executable plus deterministic content) on Hello and GameStart.
 - Version 3 is legacy. It has a stable random viewer identity, an explicit wrap-safe handshake generation on every control message, the header sequence used as an anti-replay window, Detach, Migrate and Heartbeat. It has no content identity.
 - A version 3 datagram can be decoded for diagnostics and recovery. Its parser is kept separate. The decoded header is marked `compatibilityIdentityAttested == false`. Callers that do live admission must reject such a header before applying any stream state. A version 3 Hello carries only the legacy 56-byte prefix.
 - The terminal message has carried a true post-tail state proof, echoed in TerminalAck, since version 2.
@@ -67,7 +68,7 @@ Files: [SpectatorProtocol.h](../src/spectator/SpectatorProtocol.h), [SpectatorPr
 
 Reject reasons: GameUnavailable, ResumeMismatch, ContractMismatch, CapacityReached, InvalidRequest, ArchiveUnavailable, GrantInvalid, GrantExpired, MigrationRejected, RateLimited, UnknownViewer.
 
-An unknown-viewer `InitAck`, `Ack` or `Migrate` queues a rate-limited `Reject(UnknownViewer)` so an evicted or restarted viewer detects the mismatch immediately instead of waiting for its idle timeout. `Detach` and `TerminalAck` do not emit `UnknownViewer` rejects, and a viewer that has already verified `Complete` ignores late `UnknownViewer` rejects.
+An unknown-viewer `InitAck`, `Ack` or `Migrate` queues a rate-limited `Reject(UnknownViewer)` so an evicted or restarted viewer detects the mismatch immediately instead of waiting for its idle timeout. `Detach` and `TerminalAck` do not emit `UnknownViewer` rejects, and a viewer that has already verified `Complete`, or already holds the terminal message, ignores late `UnknownViewer` rejects. A viewer that is still watching answers the reject by resuming with a new generation from the records it holds. It does this at most 4 times without receiving a new record (`kMaxUnknownViewerResumes`), then it reports the rejection.
 
 Terminal reasons: MatchEnded, SourceStopped, Superseded, ProtocolFailure.
 
@@ -114,7 +115,8 @@ Consequences that callers rely on:
 - A viewer has a stable random identity. Each handshake generation of that identity has a nonce.
 - The nonce is derived from (viewer id, generation) alone and is never zero. A migration names a new generation without negotiating a new random token, so both peers must derive the same value. Carrying the nonce on the wire lets a source reject a nonce that does not belong to the named pair without holding prior state.
 - A delayed Hello from an old generation is ignored. It does not refresh liveness and no reject is queued for it.
-- A bare Hello from a new endpoint never moves a live identity. Only Migrate does.
+- A bare Hello from a new endpoint never moves a streaming identity. Only Migrate does. The exception is the handshake: until the InitAck arrives, a Hello of the same generation may come from another port of the viewer.
+- `JumpPlan` names no generation. The source repeats it every 100 ms until the viewer acts on it, so late copies are normal. A viewer uses a plan only when its current generation asked for one and, for a jump requested during playback, only when the plan starts at the record it asked from. Any other plan is accepted and ignored.
 
 ### Hello
 

@@ -6,7 +6,7 @@ The player link is the in-game UDP link between the two game processes. [Netplay
 
 `NetplayCore` is deterministic and socket-free. The socket pump owns the socket. It feeds each fully received datagram to `onDatagram` and sends whatever `pollOutbound` returns. The pump calls `pollOutbound` even while the simulation is stalled; that call produces both the immediate sends and every time-driven retransmission and keep-alive. Tests drive the same API with fake endpoints and a fake clock.
 
-The core has no clock of its own. The pre-establishment liveness budget starts on the first pump poll, so an absolute tick value from a long-running machine cannot cause an immediate timeout.
+The core has no clock of its own. The handshake budget starts on the first pump poll, so an absolute tick value from a long-running machine cannot cause an immediate timeout. In the game this clock already runs while the casters exchange READY and START, which can take a minute when one PC loads slowly; that is why the game's budget is 90 s.
 
 `onDatagram` fully validates wire format, session, source, payload and message semantics before it changes any link, liveness, acknowledgement, ready, hash or input state.
 
@@ -15,7 +15,9 @@ The core has no clock of its own. The pre-establishment liveness budget starts o
 - The socket adapter copies the IPv4 address unchanged and converts the port to host order. The core treats the address as an opaque exact token.
 - A host may start with no known peer port (`learnPeerPort`) and learn the endpoint from a fully validated client Hello. Endpoint policy runs after envelope, session and CRC validation.
 - The source address of that Hello is not required to match the control connection's address. The 128-bit session cookie in the validated envelope is the authenticator, and with several route candidates the peer's UDP can legitimately arrive from another address (a LAN peer behind the same NAT, a hairpin through the router, a multihomed host).
-- While the host is unlocked, nothing except a valid Hello can lock it or be consumed, whatever its source. Once locked, every other source is rejected.
+- While the host is unlocked, nothing except a valid Hello can lock it or be consumed, whatever its source. Once locked, every other source is rejected, with the two exceptions below.
+- A valid Hello from another source is answered at that source, up to 4 sources per poll. The client may reach the host through several addresses, and a reply to the first one alone may never arrive.
+- The peer's port may change. `followPeerPort` moves the locked endpoint to a new port of the same IPv4 address when a datagram from it passes the full validation. Before the peer is confirmed (nothing but Hello has arrived) this happens at once; afterwards only when the known port has been silent for 1.5 s, so two live paths do not fight over the endpoint. A router that drops an idle mapping gives the peer a new port, and without this the match would go deaf.
 - The compatibility id is a bundle marker that is checked on its own; the full compatibility identity in Hello is what proves the executable and content match. A mismatch is recorded with a reason the caster can show.
 
 ## Defaults
@@ -28,7 +30,9 @@ The core has no clock of its own. The pre-establishment liveness budget starts o
 | hash resend | 100 ms |
 | ping interval | 1000 ms |
 | disconnect resend | 100 ms |
-| liveness timeout | 10000 ms |
+| liveness timeout, once established | 10000 ms |
+| handshake timeout, before that | 10000 ms; the game runtime sets 90000 ms |
+| silence before the peer's port may change | 1500 ms |
 | accepted past frames | 1023 |
 | accepted future frames | 120 |
 | input ring | 2048 frames |

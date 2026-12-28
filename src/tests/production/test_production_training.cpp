@@ -7928,10 +7928,10 @@ TEST(TuningFloorsAreThePhysicalMinimumAndMoveWithThePeer) {
     CHECK(caster.find("Your opponent is on input delay ")
           != std::string::npos);
 
-    CHECK(qnet::kProtocolVersion == 21u);
+    CHECK(qnet::kProtocolVersion == 22u);
     const std::string contract =
         readWorkspaceSource("src/ipc/BuildContract.h");
-    CHECK(contract.find("_CTRL21_") != std::string::npos);
+    CHECK(contract.find("_CTRL22_") != std::string::npos);
 }
 
 TEST(TrainingDummyIsARoleAndTheSwapExchangesIt) {

@@ -104,6 +104,7 @@ The relay is the only party that sees how a peer's UDP socket looks from the int
 - On the client, discovery is on automatically for a player-lane host registration, the only party that needs its own public mapping. It sends a request every 500 ms, at most 6 times (about 3 s). An older relay drops the versioned record, so the spent budget becomes an explicit "this relay cannot report your public address" (`observedDiscoveryExhausted`).
 - `applyObservedRegistration` fails closed on an unconfigured client, on a token that is not this registration's, on an unusable endpoint, and on a second conflicting answer, which also invalidates the record instead of picking a winner. Repeating the same endpoint is idempotent.
 - Accepted shapes: IPv4, non-zero address and port, unicast, not link-local. Loopback and private are accepted so a LAN relay works. A separate, stricter test says whether the observation may be advertised as a public route candidate; a private observation is a valid rendezvous alias and never a public candidate.
+- The relay answers only when the room is paired, so a host that waits alone would never learn its address. `discoverObservedAddress` opens a throwaway room under a random id and plays both the host and the guest in it, asks for the address, and closes both connections. The caster uses it to build the address a host shares.
 - Callers must branch on `relaySupportsObserved`. False means no authoritative answer and requires an explicit message, never a silent fallback that looks like success.
 
 ## The spectator lane
@@ -128,6 +129,8 @@ Expired, wrong viewer, wrong session and replayed grants are reported to the pee
 
 Lifetimes:
 
+- The host's clock stamps a grant's expiry and the relay's clock judges it. Both expiry checks (already expired, lives too long) allow 120 s of difference (`kPassClockAllowanceSeconds`), and consumed grant ids are remembered longer by twice that. The same allowance applies on the topology lane.
+- A grant only opens the door. Once a viewer or a topology node has registered its UDP endpoint, the end of the grant's lifetime does not cut it.
 - A viewer consumes capacity at TCP Welcome and must bind its UDP endpoint within the spectator registration timeout (default 15 s). TCP activity cannot extend that deadline. This budget is separate from the player registration budget so idle TCP leases cannot pin every viewer slot.
 - The Welcome is not a detached reservation. Closing the viewer's TCP connection detaches the viewer at once, so the client must keep the connection for the whole session.
 - An authenticated endpoint migration keeps the capacity slot and drops the previous binding.

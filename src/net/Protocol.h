@@ -9,7 +9,7 @@
 namespace qnet {
 
 constexpr uint32_t kMagic           = 0x4E393951;
-constexpr uint32_t kProtocolVersion = 21;
+constexpr uint32_t kProtocolVersion = 22;
 
 constexpr size_t kNumInputs = 30;
 

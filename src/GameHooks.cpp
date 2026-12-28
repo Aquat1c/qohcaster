@@ -19455,7 +19455,11 @@ static int netSpectatorCrossRosterTick(FrameDispatchFn orig) {
         const LONG savedDisp = InterlockedExchange(
             &g_presentationDisposition,
             static_cast<LONG>(PresentationDisposition::SuppressHistorical));
+        const uint64_t callStartedMs = GetTickCount64();
         if (orig) (void)orig();
+        // a load on a slow disk happens inside this one call and must not use up the transition limit
+        if (g_spectatorCrossJumpStartedMs != 0u)
+            g_spectatorCrossJumpStartedMs += GetTickCount64() - callStartedMs;
         InterlockedExchange(&g_presentationDisposition, savedDisp);
     };
 
@@ -19526,6 +19530,7 @@ static int netSpectatorCrossRosterTick(FrameDispatchFn orig) {
         wr32(kSceneNextAddr, 2u);
         wr32(kMatchSubAddr, static_cast<uint32_t>(-1));
         g_spectatorCrossJumpStage = SpectatorCrossRosterJumpStage::LoadTargetMatch;
+        g_spectatorCrossJumpStartedMs = GetTickCount64();
         return kNetHoldFrameRet;
     }
 

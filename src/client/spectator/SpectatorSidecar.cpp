@@ -64,7 +64,8 @@ struct SpoolRetention<C, std::void_t<decltype(C::maxRetainedRecords),
     }
 };
 
-constexpr uint64_t kHandshakeRefreshCapMs = 30000;
+constexpr uint64_t kViolationMemoryMs = 1000;
+constexpr uint64_t kDrainProgressMs = 2000;
 
 RejectReason rejectForDeny(AdmissionDenyReason reason) {
     switch (reason) {
@@ -2788,23 +2789,6 @@ IngressOutcome SpectatorSidecar::onDatagram(const RouteEndpoint& from,
         ingressQuotaAddress(from);
     AddressState& address =
         addressState(datagramQuotaAddress, nowMs);
-    if (nowMs < address.cooldownUntilMs) {
-        ++_ingressRateLimited;
-        _diagnostics.note(DiagEvent::RateLimited, nowMs, "address cooldown");
-        return IngressOutcome::AddressCooldown;
-    }
-    if (!address.packets.take(1.0, nowMs)
-        || !address.bytes.take(static_cast<double>(length), nowMs)) {
-        ++_ingressRateLimited;
-        if (++address.violations
-            >= _config.rateLimits.perIpViolationsBeforeCooldown) {
-            address.violations = 0;
-            address.cooldownUntilMs = nowMs + _config.rateLimits.perIpCooldownMs;
-        }
-        _diagnostics.note(DiagEvent::RateLimited, nowMs, "per-address ingress");
-        return IngressOutcome::RateLimitedAddress;
-    }
-
     const uint64_t token = endpointToken(from);
     ViewerRecord* viewer = nullptr;
     {
@@ -2813,6 +2797,33 @@ IngressOutcome SpectatorSidecar::onDatagram(const RouteEndpoint& from,
             auto found = _viewers.find(mapped->second);
             if (found != _viewers.end()) viewer = &found->second;
             else _tokenToViewerId.erase(mapped);
+        }
+    }
+    // friends behind one router share its address: an admitted viewer answers to its own bucket only
+    if (viewer == nullptr) {
+        if (nowMs < address.cooldownUntilMs) {
+            ++_ingressRateLimited;
+            _diagnostics.note(DiagEvent::RateLimited, nowMs,
+                              "address cooldown");
+            return IngressOutcome::AddressCooldown;
+        }
+        if (!address.packets.take(1.0, nowMs)
+            || !address.bytes.take(static_cast<double>(length), nowMs)) {
+            ++_ingressRateLimited;
+            if (nowMs >= address.lastViolationMs
+                && nowMs - address.lastViolationMs > kViolationMemoryMs) {
+                address.violations = 0;
+            }
+            address.lastViolationMs = nowMs;
+            if (++address.violations
+                >= _config.rateLimits.perIpViolationsBeforeCooldown) {
+                address.violations = 0;
+                address.cooldownUntilMs =
+                    nowMs + _config.rateLimits.perIpCooldownMs;
+            }
+            _diagnostics.note(DiagEvent::RateLimited, nowMs,
+                              "per-address ingress");
+            return IngressOutcome::RateLimitedAddress;
         }
     }
     if (viewer && !viewer->grantPackets.take(1.0, nowMs)) {
@@ -2969,6 +2980,12 @@ IngressOutcome SpectatorSidecar::onDatagram(const RouteEndpoint& from,
             // no routing change yet: a bare hello from another endpoint is not an authenticated migration
             helloKnown = &known->second;
             helloSameEndpoint = known->second.endpointToken == token;
+            if (!helloSameEndpoint
+                && isRelayIngress(from)
+                       != isRelayIngress(known->second.endpoint)) {
+                ++_ingressRejected;
+                return IngressOutcome::ProtocolRejected;
+            }
             viewer = &known->second;
         }
         helloAdmitted = true;
@@ -3038,6 +3055,20 @@ IngressOutcome SpectatorSidecar::onDatagram(const RouteEndpoint& from,
     }
     switch (result) {
     case IngressResult::Accepted:
+        if (helloKnown && !helloSameEndpoint) {
+            SourceViewerSnapshot moved{};
+            if (_source->viewerSnapshot(helloViewerId, moved)
+                && moved.endpoint == token) {
+                QLOG("[spectator-sidecar] hello follows viewer=%016llX to "
+                     "%s:%u",
+                     static_cast<unsigned long long>(helloViewerId),
+                     qnet::formatIpv4BE(from.ipv4BE).c_str(),
+                     static_cast<unsigned>(from.port));
+                moveViewerEndpoint(*helloKnown, token, from,
+                                   datagramQuotaAddress, address);
+                helloSameEndpoint = true;
+            }
+        }
         if (helloKnown && helloSameEndpoint) {
             HelloPayload accepted{};
             if (decodePayload(datagram.payload, accepted)) {
@@ -3063,7 +3094,7 @@ IngressOutcome SpectatorSidecar::onDatagram(const RouteEndpoint& from,
                 } else if (helloKnown->state == ViewerServiceState::Handshaking
                            && nowMs >= helloKnown->firstAdmittedAtMs
                            && nowMs - helloKnown->firstAdmittedAtMs
-                                  <= kHandshakeRefreshCapMs) {
+                                  <= kHandshakeRefreshWindowMs) {
                     // measure the handshake deadline from the runtime's hello, not the caster's preflight seconds earlier
                     helloKnown->admittedAtMs = nowMs;
                 }
@@ -3073,25 +3104,13 @@ IngressOutcome SpectatorSidecar::onDatagram(const RouteEndpoint& from,
             auto known = _viewers.find(migrate.viewerId);
             if (known != _viewers.end()
                 && known->second.endpointToken != token) {
-                _tokenToViewerId.erase(known->second.endpointToken);
-                auto previous =
-                    _addresses.find(
-                        known->second.ingressQuotaAddress);
-                if (previous != _addresses.end()
-                    && previous->second.viewers > 0) {
-                    --previous->second.viewers;
-                }
-                known->second.endpointToken = token;
-                known->second.endpoint = from;
-                known->second.ingressQuotaAddress =
-                    datagramQuotaAddress;
+                moveViewerEndpoint(known->second, token, from,
+                                   datagramQuotaAddress, address);
                 known->second.generation = migrate.newGeneration;
                 known->second.bootstrapRecord = migrate.resumeRecord;
                 known->second.admittedAtMs = nowMs;
                 known->second.firstAdmittedAtMs = nowMs;
                 known->second.lastProgressMs = nowMs;
-                _tokenToViewerId[token] = known->second.viewerId;
-                if (&address != &_overflowAddress) ++address.viewers;
                 viewer = &known->second;
                 (void)beginTopologyViewerRebind(
                     viewer->viewerId, viewer->generation, nowMs);
@@ -3130,6 +3149,8 @@ bool SpectatorSidecar::reservationExpired(
     const Reservation& reservation,
     uint64_t nowMs,
     uint64_t unixNow) const {
+    // a set outlasts its passes: a viewer dropped after five minutes could never come back
+    if (nowMs < reservation.reattachUntilMs) return false;
     const bool wallExpired =
         reservation.grant.expiryUnix != 0
         && unixNow > reservation.grant.expiryUnix;
@@ -3241,10 +3262,6 @@ AdmissionDecision SpectatorSidecar::admit(
         denyReason = AdmissionDenyReason::ServiceExpired;
         return AdmissionDecision::Deny;
     }
-    if (_phase == SidecarPhase::Sealed || _phase == SidecarPhase::Draining) {
-        denyReason = AdmissionDenyReason::ServiceExpired;
-        return AdmissionDecision::Deny;
-    }
     if (_policy == AdmissionPolicy::Disabled) {
         denyReason = AdmissionDenyReason::PolicyDisabled;
         return AdmissionDecision::Deny;
@@ -3301,7 +3318,10 @@ AdmissionDecision SpectatorSidecar::admit(
                                        hello.resumeDigest);
         if (relayGrant != isRelayIngress(from)
             || (!resumeMatchesGrant && !resumeVerifiedForReattach)
-            || !reservationGrantValid(held, unixNow)) {
+            || !reservationGrantValid(
+                held, reattaching && held.grant.expiryUnix != 0
+                          ? (std::min)(unixNow, held.grant.expiryUnix)
+                          : unixNow)) {
             denyReason = AdmissionDenyReason::GrantInvalid;
             return AdmissionDecision::Deny;
         }
@@ -3423,9 +3443,7 @@ bool SpectatorSidecar::issueGrant(const GrantRequest& request,
         denyReason = AdmissionDenyReason::GrantInvalid;
         return false;
     }
-    if (_phase == SidecarPhase::Expired
-        || _phase == SidecarPhase::Sealed
-        || _phase == SidecarPhase::Draining) {
+    if (_phase == SidecarPhase::Expired) {
         denyReason = AdmissionDenyReason::ServiceExpired;
         return false;
     }
@@ -3438,7 +3456,7 @@ bool SpectatorSidecar::issueGrant(const GrantRequest& request,
         existing != _reservations.end()
         && existing->second.grant.route != request.route;
     if (existing != _reservations.end() && !replacing) {
-        const Reservation& held = existing->second;
+        Reservation& held = existing->second;
         const bool exactRetry =
             !held.bound && !held.consumed && !held.declined && !held.revoked
             && !reservationExpired(held, nowMs, unixNow)
@@ -3446,6 +3464,7 @@ bool SpectatorSidecar::issueGrant(const GrantRequest& request,
             && held.grant.resumeDigest == request.resumeDigest
             && held.peerIpv4BE == request.peerIpv4BE;
         if (exactRetry) {
+            held.capacityHeldUntilMs = capacityHoldUntil(nowMs);
             out = held.grant;
             return true;
         }
@@ -3585,8 +3604,7 @@ bool SpectatorSidecar::issueGrant(const GrantRequest& request,
     reservation.issuedAtMs = nowMs;
     reservation.expiresAtMs = saturatingDeadline(
         nowMs, lifetimeSeconds * 1000ull);
-    reservation.capacityHeldUntilMs = saturatingDeadline(
-        nowMs, _config.handshakeDeadlineMs);
+    reservation.capacityHeldUntilMs = capacityHoldUntil(nowMs);
     reservation.approved = _policy != AdmissionPolicy::AskHost;
 
     if (replacing) {
@@ -3611,6 +3629,23 @@ std::vector<uint64_t> SpectatorSidecar::pendingApprovals() const {
     return pending;
 }
 
+ViewerApproval SpectatorSidecar::approvalState(uint64_t viewerId) const {
+    const auto found = _reservations.find(viewerId);
+    if (found == _reservations.end()) return ViewerApproval::Unknown;
+    if (found->second.declined || found->second.revoked)
+        return ViewerApproval::Declined;
+    if (found->second.consumed && !found->second.bound)
+        return ViewerApproval::Unknown;
+    return found->second.approved ? ViewerApproval::Approved
+                                  : ViewerApproval::Pending;
+}
+
+uint64_t SpectatorSidecar::capacityHoldUntil(uint64_t nowMs) const {
+    return saturatingDeadline(
+        nowMs, (std::min)(_config.capacityHoldMs,
+                          _config.handshakeDeadlineMs));
+}
+
 bool SpectatorSidecar::approveViewer(uint64_t viewerId, uint64_t nowMs) {
     sweepReservations(nowMs);
     auto found = _reservations.find(viewerId);
@@ -3622,6 +3657,8 @@ bool SpectatorSidecar::approveViewer(uint64_t viewerId, uint64_t nowMs) {
     }
     found->second.approved = true;
     found->second.declined = false;
+    if (!found->second.bound)
+        found->second.capacityHeldUntilMs = capacityHoldUntil(nowMs);
     return true;
 }
 
@@ -3687,7 +3724,7 @@ void SpectatorSidecar::armReattach(const uint64_t viewerId,
     if (held.revoked || held.declined) return;
     held.reattachUntilMs = nowMs + kReattachWindowMs;
     QLOG("[spectator-sidecar] re-attach armed viewer=%s for %llums: this "
-         "source dropped it for no progress, so its pass stays redeemable",
+         "source dropped it, so its pass stays redeemable",
          qclient::spectator::redactedTag(viewerId).c_str(),
          static_cast<unsigned long long>(kReattachWindowMs));
 }
@@ -3978,6 +4015,22 @@ void SpectatorSidecar::retireViewer(uint64_t viewerId,
     publishResumeFloor();
 }
 
+void SpectatorSidecar::moveViewerEndpoint(ViewerRecord& viewer,
+                                          const uint64_t token,
+                                          const RouteEndpoint& endpoint,
+                                          const QuotaAddress& quotaAddress,
+                                          AddressState& address) {
+    _tokenToViewerId.erase(viewer.endpointToken);
+    auto previous = _addresses.find(viewer.ingressQuotaAddress);
+    if (previous != _addresses.end() && previous->second.viewers > 0)
+        --previous->second.viewers;
+    viewer.endpointToken = token;
+    viewer.endpoint = endpoint;
+    viewer.ingressQuotaAddress = quotaAddress;
+    _tokenToViewerId[token] = viewer.viewerId;
+    if (&address != &_overflowAddress) ++address.viewers;
+}
+
 void SpectatorSidecar::removeProvisionalViewer(uint64_t viewerId) {
     auto viewer = _viewers.find(viewerId);
     if (viewer == _viewers.end()) return;
@@ -4024,6 +4077,7 @@ void SpectatorSidecar::enforceDeadlines(uint64_t nowMs) {
         ViewerRecord& viewer = entry.second;
         bool caughtUp = false;
         bool sourceRetired = false;
+        bool mayReturn = false;
         ViewerServiceState sourceFinal =
             ViewerServiceState::DeadlineExpired;
         SourceViewerSnapshot snapshot{};
@@ -4033,6 +4087,9 @@ void SpectatorSidecar::enforceDeadlines(uint64_t nowMs) {
                 viewer.lastAckedRecord = snapshot.acknowledgedNextRecord;
                 viewer.lastProgressMs = nowMs;
             }
+            // events advance without records: a pause is progress too
+            viewer.lastProgressMs =
+                (std::max)(viewer.lastProgressMs, snapshot.lastProgressMs);
             caughtUp = snapshot.caughtUp;
             if (caughtUp) {
                 viewer.lastProgressMs = nowMs;
@@ -4066,12 +4123,16 @@ void SpectatorSidecar::enforceDeadlines(uint64_t nowMs) {
                 case SourceRetirementReason::Removed:
                     sourceFinal = ViewerServiceState::Kicked;
                     break;
-                case SourceRetirementReason::None:
                 case SourceRetirementReason::Idle:
-                case SourceRetirementReason::HandshakeDeadline:
                 case SourceRetirementReason::NoProgressDeadline:
                 case SourceRetirementReason::TerminalAckDeadline:
                 case SourceRetirementReason::LagLimit:
+                    mayReturn =
+                        viewer.state != ViewerServiceState::Handshaking;
+                    sourceFinal = ViewerServiceState::DeadlineExpired;
+                    break;
+                case SourceRetirementReason::None:
+                case SourceRetirementReason::HandshakeDeadline:
                 case SourceRetirementReason::ArchiveUnavailable:
                     sourceFinal = ViewerServiceState::DeadlineExpired;
                     break;
@@ -4081,6 +4142,8 @@ void SpectatorSidecar::enforceDeadlines(uint64_t nowMs) {
         }
 
         if (sourceRetired) {
+            // the source's own timers fire first as often as ours: both must leave the pass redeemable
+            if (mayReturn) armReattach(viewer.viewerId, nowMs);
             retire.emplace_back(entry.first, sourceFinal);
             continue;
         }
@@ -4100,11 +4163,13 @@ void SpectatorSidecar::enforceDeadlines(uint64_t nowMs) {
                    > _config.terminalAckDeadlineMs) {
             _diagnostics.note(DiagEvent::TerminalDeadline, nowMs,
                               "viewer never acknowledged the terminal");
+            armReattach(viewer.viewerId, nowMs);
             retire.emplace_back(entry.first,
                                 ViewerServiceState::DeadlineExpired);
             continue;
         }
         if (!caughtUp
+            && viewer.state != ViewerServiceState::Handshaking
             && nowMs - viewer.lastProgressMs
                    > _config.noProgressDeadlineMs) {
             armReattach(viewer.viewerId, nowMs);
@@ -4120,16 +4185,29 @@ void SpectatorSidecar::enforceDeadlines(uint64_t nowMs) {
     if (_phase == SidecarPhase::Sealed && !_viewers.empty())
         setPhase(SidecarPhase::Draining, nowMs);
 
-    if (nowMs >= _drainDeadlineMs && !_viewers.empty()) {
-        std::vector<uint64_t> tokens;
-        tokens.reserve(_viewers.size());
-        for (const auto& entry : _viewers) tokens.push_back(entry.first);
-        for (uint64_t token : tokens)
-            retireViewer(token, ViewerServiceState::DeadlineExpired, nowMs);
+    const bool draining = _phase == SidecarPhase::Sealed
+                       || _phase == SidecarPhase::Draining;
+    const bool drainOver = draining && nowMs >= _drainDeadlineMs;
+    if (drainOver) {
+        std::vector<uint64_t> finished;
+        finished.reserve(_viewers.size());
+        for (const auto& entry : _viewers) {
+            const ViewerRecord& viewer = entry.second;
+            // a viewer still downloading keeps the retained set: cutting it here loses the end of the match
+            const bool downloading =
+                viewer.state == ViewerServiceState::Handshaking
+                || (viewer.state == ViewerServiceState::Streaming
+                    && nowMs - viewer.lastProgressMs <= kDrainProgressMs);
+            if (!downloading) finished.push_back(entry.first);
+        }
+        for (const uint64_t viewerId : finished) {
+            armReattach(viewerId, nowMs);
+            retireViewer(viewerId, ViewerServiceState::DeadlineExpired,
+                         nowMs);
+        }
     }
 
-    if (_viewers.empty()
-        && (_phase == SidecarPhase::Sealed || _phase == SidecarPhase::Draining)) {
+    if (draining && (_viewers.empty() || drainOver)) {
         setPhase(SidecarPhase::Retained, nowMs);
         if (_retentionUntilMs == 0)
             _retentionUntilMs = nowMs + _config.retentionMs;
@@ -4719,6 +4797,8 @@ public:
         relay.sa.sin_addr.s_addr = config.relay.ipv4BE;
         relay.sa.sin_port = htons(config.relay.port);
         _autopunch.configure(_socket.boundPort(), relay);
+        // in a second match the relay would still name the dead socket of the first
+        _autopunch.setAlias(qnet::autopunch::randomAlias());
         _autopunchPeers.configure(relay);
         // lookups must carry this socket's own bound port or the relay answers another socket on the same public address
         _autopunchPeers.setLocalPort(_socket.boundPort());
@@ -4854,7 +4934,7 @@ public:
         direct.sa.sin_addr.s_addr = peerIpv4NetworkOrder;
         if (dataPort != 0) {
             direct.sa.sin_port = htons(dataPort);
-            acted |= _autopunchPeers.addKnownPeer(direct, nowMs);
+            acted |= _autopunchPeers.addKnownPeer(direct, nowMs, true);
         }
         if (controlPort != 0 && controlPort != dataPort) {
             direct.sa.sin_port = htons(controlPort);
@@ -6113,6 +6193,12 @@ bool sidecarNoteAdmittedViewer(uint32_t peerIpv4NetworkOrder,
                                          dataPort, monotonicMs());
 }
 
+ViewerApproval sidecarApprovalState(uint64_t viewerId) {
+    std::lock_guard<std::mutex> lock(g_sidecarMutex);
+    return g_sidecar ? g_sidecar->approvalState(viewerId)
+                     : ViewerApproval::Unknown;
+}
+
 bool sidecarApproveViewer(uint64_t viewerId) {
     std::lock_guard<std::mutex> lock(g_sidecarMutex);
     return g_sidecar
@@ -6368,6 +6454,9 @@ bool sidecarKickViewer(uint64_t) { return false; }
 bool sidecarRevokeGrant(uint64_t) { return false; }
 bool sidecarReleaseViewerReservation(uint64_t) { return false; }
 bool sidecarNoteAdmittedViewer(uint32_t, uint16_t, uint16_t) { return false; }
+ViewerApproval sidecarApprovalState(uint64_t) {
+    return ViewerApproval::Unknown;
+}
 bool sidecarApproveViewer(uint64_t) { return false; }
 bool sidecarDeclineViewer(uint64_t) { return false; }
 bool sidecarIssueGrant(const GrantRequest&, SpectatorGrant&,

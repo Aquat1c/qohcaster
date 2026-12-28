@@ -168,6 +168,7 @@ bool NetplayCore::validConfig(const CoreConfig& config) {
         || config.pingIntervalMs == 0
         || config.disconnectResendMs == 0
         || config.livenessTimeoutMs <= config.pingIntervalMs
+        || config.handshakeTimeoutMs <= config.helloResendMs
         || config.maxPastFrames >= kInputRingSize
         || config.maxFutureFrames >= kInputRingSize
         || static_cast<uint64_t>(config.maxPastFrames)
@@ -187,6 +188,7 @@ void NetplayCore::reset(const CoreConfig& config) {
     _peer = config.expectedPeer;
     _peerLocked = _configValid && _peer.port != 0;
     _established = false;
+    _peerConfirmed = false;
     _pollClockStarted = false;
     _firstPollMs = 0;
     _lastValidReceiveMs = 0;
@@ -231,7 +233,8 @@ void NetplayCore::reset(const CoreConfig& config) {
     _lastInputSendMs = 0;
     _sentHello = false;
     _lastHelloSendMs = 0;
-    _helloAckPending = false;
+    _helloAckTargets = {};
+    _helloAckTargetCount = 0;
 
     _hasLocalReady = false;
     _localReady = {};
@@ -446,6 +449,31 @@ void NetplayCore::advanceRemoteAck() {
     }
 }
 
+bool NetplayCore::followPeerPort(const Endpoint& source,
+                                 const uint8_t* bytes,
+                                 size_t length,
+                                 uint64_t nowMs) {
+    if (!_configValid || !_peerLocked || _terminal.active) return false;
+    if (source.ipv4 != _peer.ipv4 || source.port == 0
+        || source.port == _peer.port) {
+        return false;
+    }
+    // a hello proves only one direction: until other traffic follows, the peer may still be on another path
+    if (_peerConfirmed
+        && (nowMs < _lastValidReceiveMs
+            || nowMs - _lastValidReceiveMs < _config.portFollowSilenceMs)) {
+        return false;
+    }
+    wire::Datagram datagram{};
+    if (wire::decodeDatagram(bytes, length, _config.sessionId,
+                             _config.cookie, datagram)
+        != wire::DecodeError::None) {
+        return false;
+    }
+    _peer = source;
+    return true;
+}
+
 IngressResult NetplayCore::onDatagram(const Endpoint& source,
                                       const uint8_t* bytes,
                                       size_t length,
@@ -500,7 +528,12 @@ IngressResult NetplayCore::onDatagram(const Endpoint& source,
                 _peerLocked = true;
             }
             _established = true;
-            _helloAckPending = true;
+            const auto end = _helloAckTargets.begin()
+                + static_cast<std::ptrdiff_t>(_helloAckTargetCount);
+            if (std::find(_helloAckTargets.begin(), end, source) == end
+                && _helloAckTargetCount < _helloAckTargets.size()) {
+                _helloAckTargets[_helloAckTargetCount++] = source;
+            }
             break;
         }
 
@@ -889,6 +922,8 @@ IngressResult NetplayCore::onDatagram(const Endpoint& source,
     }
 
     _lastValidReceiveMs = nowMs;
+    if (datagram.header.type != wire::MessageType::Hello)
+        _peerConfirmed = true;
     return IngressResult::Accepted;
 }
 
@@ -1048,7 +1083,9 @@ std::vector<OutboundDatagram> NetplayCore::pollOutbound(uint64_t nowMs) {
         _established ? _lastValidReceiveMs : _firstPollMs;
     if (!_terminal.active
         && nowMs >= livenessBaseMs
-        && nowMs - livenessBaseMs > _config.livenessTimeoutMs) {
+        && nowMs - livenessBaseMs > (_established
+               ? _config.livenessTimeoutMs
+               : _config.handshakeTimeoutMs)) {
         setLocalTerminalError(
             wire::TerminalErrorCode::Timeout, 0,
             _established
@@ -1110,7 +1147,7 @@ std::vector<OutboundDatagram> NetplayCore::pollOutbound(uint64_t nowMs) {
         return out;
     }
 
-    if (_helloAckPending) {
+    if (_helloAckTargetCount > 0) {
         wire::HelloPayload hello{
             _config.compatibilityId,
             _config.localRole,
@@ -1118,10 +1155,13 @@ std::vector<OutboundDatagram> NetplayCore::pollOutbound(uint64_t nowMs) {
             _config.compatibilityIdentity,
         };
         std::vector<uint8_t> payload;
-        if (wire::encodePayload(hello, payload)
-            && appendOutbound(wire::MessageType::HelloAck, payload, out)) {
-            _helloAckPending = false;
+        if (wire::encodePayload(hello, payload)) {
+            for (size_t i = 0; i < _helloAckTargetCount; ++i) {
+                if (appendOutbound(wire::MessageType::HelloAck, payload, out))
+                    out.back().destination = _helloAckTargets[i];
+            }
         }
+        _helloAckTargetCount = 0;
     }
     if (!_established) return out;
 

@@ -278,10 +278,11 @@ The punch-relay lookup list is kept independently of the QSP race's deduplicatio
    - A transient control failure (dial timeout, lost answer) is retried up to 3 attempts with a 250 ms pause, as long as 12 s of budget remains for the data race that follows. One silent exchange is not evidence of an unreachable host; giving up would launch a blind runtime.
    - A confirmed SPECTATE_LIVE answer must carry a complete matching identity. A host that is live with different credentials means the pasted code is for an older session (StaleSession), and preflight fails before a socket is opened.
    - When the control endpoint is unreachable but the URI carries candidates and a secret, preflight continues with the copied-capability fallback. That path has no asserted control-plane peer identity and carries no per-viewer grant. Its QSP GameStart is capability-correlated and compatibility-attested and is checked before route success. A mismatching GameStart on that path stays terminal; relay fallback never hides a compatibility error observed on a reached direct source.
+   - When the host has to approve each viewer, the answer is Pending. Preflight repeats the request every 2 s for up to 180 s, and Esc cancels it. `onHostApprovalPending` lets the caster show that it is waiting. This time is added to the preflight budget, so a slow answer does not shorten the race that follows. The relay admission in step 7 waits the same way.
    - With no control port at all, preflight falls back to the printed direct endpoint only, and the race still has to prove it.
    - In a player-relay room there is no third-party host control listener. The copied URI is the public relay admission contract: the relay validates the bearer token and returns a fresh per-viewer lease.
-4. Direct and punched race, for `directRaceMs` (3000 ms). Each round sends a one-byte punch and a Hello to every candidate that is due. The viewer's outbound datagram opens the return mapping so the source's reply is not dropped by this side's NAT. A direct-race budget of zero is the diagnostic contract for forced punch or forced relay: not even one direct Hello is sent.
-5. Punch assist, for up to 10 s. It runs only after the direct race failed and before the relay lane, so a viewer who can connect directly never waits for it. The viewer registers its exact socket with the punch relay and asks about every validated non-relay address the source advertised, at a 1 s cadence (one register and one deduplicated lookup per round, not per wait slice). The relay sees both parties from outside and tells both at once, so the two probe bursts cross. Every candidate keeps being probed while the assist runs. Lookups stop once a mapping is known; the race over advertised and learned candidates continues until the window closes or one confirms. A learned address is raced at once. The assist is reported as having run only when the viewer socket registered and sent at least one lookup.
+4. Direct and punched race, for `directRaceMs` (3000 ms), measured from its own start so that a slow control exchange does not use it up. Each round sends a one-byte punch and a Hello to every candidate that is due. The viewer's outbound datagram opens the return mapping so the source's reply is not dropped by this side's NAT. A direct-race budget of zero is the diagnostic contract for forced punch or forced relay: not even one direct Hello is sent.
+5. Punch assist, for up to 10 s. It runs only after the direct race failed and before the relay lane, so a viewer who can connect directly never waits for it. The viewer registers its exact socket with the punch relay and asks about every validated non-relay address the source advertised, at a 1 s cadence (one register and one deduplicated lookup per round, not per wait slice). The relay sees both parties from outside and tells both at once, so the two probe bursts cross. Every candidate keeps being probed while the assist runs. Lookups continue for the whole window, because the first answer may name a socket nobody reads any more; the race over advertised and learned candidates continues until the window closes or one confirms. A learned address is raced at once. The assist is reported as having run only when the viewer socket registered and sent at least one lookup.
 6. Retry race. If nothing confirmed, every candidate (advertised and learned) keeps racing for the rest of the lane budget. Late answers are common: the host's sidecar registers with the relay every two seconds, its punch burst toward the viewer runs for ten, and a loaded host answers Hello late. With a zero direct-race budget only a relay-learned address is retried.
 7. Relay fallback, per viewer. It never borrows the player room slot.
 8. Diagnosis when nothing confirmed.
@@ -292,7 +293,9 @@ When a relay lane is possible, the assist and the retry race leave it a reserve 
 
 A mapping from the punch relay arrives from an endpoint that is not a candidate, so it is recognised before the unsolicited-endpoint filter. It is accepted only from the relay's exact address: anyone can send eight bytes, and a forged mapping would add an attacker-chosen candidate to the race.
 
-The mapping format has no lookup id, so correlation is local and bounded. A mapping is accepted only while a matching source endpoint and route generation is outstanding. The mapping's internal port is the target's registered internal port and its address is the target's observed address; both must bind the response to an active source candidate. The viewer's own local port has no role in the comparison. A mapping whose internal port is not one of the ports asked about describes a different socket behind the same address, and the rejection log names those fields.
+The mapping format has no lookup id, so correlation is local and bounded. A mapping is accepted only while a lookup for the same address and route generation is outstanding. Its internal port may differ from the port asked about: the relay answers with the socket it saw last for that address, whichever port the lookup named. A mapping that names this viewer's own local port is refused, because behind the host's own router the relay can answer with this very socket. The rejection log names those fields.
+
+A mapping for a port that was never asked about is a guess. It may be another socket of the same host, for example the player's. It is raced like any other candidate, but its silence or a foreign answer from it says nothing about the spectate key.
 
 In a forced-punch run, the ordinary QSP candidates are cleared before the relay response is pumped, so a queued direct heartbeat cannot prove the route while the mapping is pending.
 
@@ -300,9 +303,9 @@ A confirmation through a relay-learned address is labelled Punched whatever its 
 
 ### Handling answers during the race
 
-- An answer from an endpoint that is not a probe is ignored.
-- A punch echo proves the route even though no QSP message has been accepted. This separates a refused credential from an unreachable route.
-- A source that answers with a different session cookie proves the route works and the credential does not.
+- An answer from an address that is not a candidate is ignored. An answer from a candidate's address but another port, either a one-byte punch or a datagram that decodes for this session, adds that port as a guessed candidate: a router may answer from another port than the one it advertised. Forced-punch runs do not do this.
+- A punch echo proves the route even though no QSP message has been accepted. This separates a refused credential from an unreachable route. An echo from a guessed candidate does not count.
+- A source that answers with a different session cookie proves the route works and the credential does not. This does not count from a guessed candidate either.
 - An answer naming an older generation never confirms the attempt.
 - A GameStart manifest that passes contract, fingerprint and metadata validation confirms the route.
 - An explicit pre-game waiting Heartbeat is a valid result: route and credential are proven, and the game may be launched to hold at the rendezvous.
@@ -335,7 +338,7 @@ An unreachable relay is not a diagnosis of the match. If the direct phase alread
 
 On success the socket stays open. The caller owns the `RouteIo` across the launch and takes the socket with `detachViewerSocket()`, which transfers ownership without closing. The socket carries the NAT mapping, the punch state, the local port and the source-side slot the Hello created. If preflight closed it and the runtime opened another, the runtime would say Hello as a different viewer, and with a one-viewer limit a successful preflight would cause the real viewer to be rejected as full. For a relay route the relay binding is handed over with the socket.
 
-The result also carries `nextSequence`, the next unused viewer-to-source header sequence. The runtime that adopts the socket continues that sequence space. A runtime that restarts at 1 has its Hello and every InitAck dropped as replays until it burns through the spent sequences (one per 250 ms resend); past the ten-second handshake deadline the source retires the viewer and its one-use grant is spent.
+The result also carries `nextSequence`, the next unused viewer-to-source header sequence. The runtime that adopts the socket continues that sequence space. A runtime that restarts at 1 has its Hello and every InitAck dropped as replays until it burns through the spent sequences (one per 250 ms resend); past the source's handshake deadline the source retires the viewer and its one-use grant is spent.
 
 On success `reservationsReleased` is false: the confirmed slot belongs to the viewer.
 
@@ -369,7 +372,7 @@ Every terminal outcome maps to exactly one failure code with its own stable user
 | Unreachable | no candidate confirmed and no relay available | no |
 | RelayUnavailable | direct failed and no relay to fall back to | no |
 | ManifestInvalid | contract, fingerprint or metadata refused locally | yes |
-| HostDeclined | the host said no | yes |
+| HostDeclined | the host said no, or did not answer the request within 180 s | yes |
 | Timeout | the handshake did not finish in time | no |
 | InternalError | the connection could not be prepared locally | no |
 | LiveRouteUnavailable | control proved the session live, but no data candidate or relay answered | yes |
@@ -412,6 +415,7 @@ A route that dies mid-stream is re-established without discarding verified recor
 | Handshake (GameStart) resend | 250 ms |
 | Retransmit timer | 350 ms |
 | Terminal resend | 250 ms |
+| Jump plan resend | 100 ms |
 | Idle timeout (silence bound) | 15 s |
 | Handshake deadline | 10 s |
 | No-progress deadline | 30 s |
@@ -423,12 +427,13 @@ A route that dies mid-stream is re-established without discarding verified recor
 | Unacknowledged records per viewer | 8192 |
 | Unacknowledged bytes per viewer | 512 KiB |
 
-The retransmit timer sits slightly above the supported stable 300 ms RTT, so a healthy high-latency path sees no needless repair traffic. The in-process source in the game runtime arms tighter budgets than these defaults (32 viewers, one packet per viewer per turn, eight packets per poll); the production tests use those budgets. The sidecar's source uses a global budget of 32 packets per poll: 24 data packets plus 8 reserved for control, with the default per-viewer budget.
+The retransmit timer sits slightly above the supported stable 300 ms RTT, so a healthy high-latency path sees no needless repair traffic. The in-process source in the game runtime arms tighter budgets than these defaults (32 viewers, one packet per viewer per turn, eight packets per poll); the production tests use those budgets. The sidecar's source uses a global budget of 32 packets per poll: 24 data packets plus 8 reserved for control, with the default per-viewer budget. It also sets its own deadlines: 20 s idle, 30 s handshake, 20 s no progress and 15 s TerminalAck.
 
 ### Admission
 
 - No state is created until a complete, correctly scoped Hello validates. The per-generation nonce must belong to the named identity and generation pair; a malformed or forged handshake is rejected before any archive lookup.
-- Viewers are keyed by viewer identity. A bare Hello never moves a live identity to a new endpoint; that requires an authenticated Migrate.
+- Viewers are keyed by viewer identity. A bare Hello never moves a streaming viewer to a new endpoint; that requires an authenticated Migrate. While the source still waits for the InitAck, a Hello of the same generation does move it: the caster greets first and the game continues, and a router may give the game's packets another port.
+- The handshake deadline is counted from the latest Hello accepted within 30 s of the first one, because the game says Hello seconds after the caster did.
 - A Hello naming a strictly older generation is ignored completely: no liveness refresh, no reject traffic, no state change.
 - A viewer may arrive as soon as the host prints the access capability, before the players finish READY and GameStart is published. That is a retryable wait: no viewer state is created and no terminal Reject is sent.
 - Once a "latest game" request has resolved for one generation, every retransmission of that generation stays pinned to the concrete game it selected.
@@ -469,8 +474,8 @@ When bounded retention rotates past a viewer's cursor, the source says so explic
 
 A viewer is retired, alone, for one of these reasons: Completed, Detached, Idle, HandshakeDeadline, NoProgressDeadline, TerminalAckDeadline, LagLimit, ArchiveUnavailable, Removed. The reason stays readable from the retired-viewer ring.
 
-- The idle timeout bounds silence, not phase lifetime. A credentialed viewer that keeps sending valid but useless traffic is still retired by the handshake, no-progress or terminal-ack deadline.
-- A converged viewer has nothing to make progress on. That is health, not a stall, and the no-progress deadline does not apply.
+- The idle timeout bounds silence, not phase lifetime. It does not apply while the source waits for the InitAck; the handshake deadline covers that phase. A credentialed viewer that keeps sending valid but useless traffic is still retired by the handshake, no-progress or terminal-ack deadline.
+- A converged viewer has nothing to make progress on. That is health, not a stall, and the no-progress deadline does not apply. A viewer with an active jump plan is converged once it has everything up to the jump point.
 - LagLimit: a viewer may ack slowly but may never fall more than the record or byte ceiling behind. Lag is measured from the smallest backlog the viewer has had since it entered streaming, starting with the backlog at that moment. A viewer that joins a long set late starts with a backlog far above the ceiling and is allowed to drain it; what retires it is falling a further ceiling behind its best position. Equality is allowed; the first record or event that crosses a limit retires only that viewer. A viewer that stops advancing is retired by the no-progress deadline, and one that falls below the retention floor by ResumeMismatch.
 - Retirement telemetry is best effort. Retiring the slot always succeeds.
 
@@ -662,19 +667,22 @@ The session and route layers contribute these bounds.
 | Retry race | the rest of the budget minus the relay reserve | preflight |
 | Relay reserve | min(5 s, budget / 3) | preflight |
 | Relay "source not registered yet" retry | relay's retry-after or 500 ms per attempt, inside the budget | preflight |
-| Source handshake (awaiting InitAck) | 10 s | source |
-| Source idle (silence) | 15 s | source |
-| Source no progress | 30 s | source |
+| Host approval | 180 s, asked every 2 s, outside the preflight budget | preflight |
+| Source handshake (awaiting InitAck) | 30 s | sidecar source |
+| Source idle (silence) | 20 s | sidecar source |
+| Source no progress | 20 s | sidecar source |
 | Source awaiting TerminalAck | 15 s | source |
 | Viewer TerminalAck resend | 8 sends, 250 ms apart | viewer |
+| Viewer resume after UnknownViewer | 4 times without a new record | viewer |
+| Viewer wait for a jump plan after other answers arrive | 300 ms | viewer |
 
 Relations that must hold:
 
-- The 45 s source-gone bound is longer than the source's 15 s idle timeout. The source retires a viewer without telling it, so this bound is the only thing that ends a stream whose source walked away, and it must outlast the source's own patience or the two race.
+- The 45 s source-gone bound is longer than the source's 20 s idle timeout. The source retires a viewer without telling it, so this bound is the only thing that ends a stream whose source walked away, and it must outlast the source's own patience or the two race.
 - The 2 s idle dwell survives one lost Heartbeat and is shorter than the 45 s source-gone bound, so the prime escape fires on a source the viewer still trusts.
 - The 30 s start rendezvous is shorter than the 300 s GameStart wait: by then the source has proved it is there.
 - The game runtime must reach every bound. A bound nothing calls ends no wait.
-- The runtime that adopts a preflight socket must send its first accepted Hello inside the source's 10 s handshake deadline. That is why the sequence handoff matters: a runtime that restarts its sequence loses one 250 ms resend per sequence the preflight spent.
+- The runtime that adopts a preflight socket must send its first accepted Hello inside the source's 30 s handshake deadline. That is why the sequence handoff matters: a runtime that restarts its sequence loses one 250 ms resend per sequence the preflight spent.
 - The punch assist matches the players' own 10 s punch window. The source's registration refreshes every two seconds and its burst toward a viewer runs for ten.
 - The Heartbeat interval (1 s) is far below every liveness bound, so a held or paused source never looks dead.
 - The retransmit timer (350 ms) stays above the supported 300 ms RTT.

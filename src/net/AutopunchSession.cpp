@@ -1,4 +1,5 @@
 #include "AutopunchSession.h"
+#include "SecureRandom.h"
 
 #include <cstring>
 
@@ -14,6 +15,12 @@ bool due(bool sentOnce, uint64_t last, uint64_t now, uint64_t interval) {
 
 }
 
+uint16_t randomAlias() {
+    bool degraded = false;
+    return static_cast<uint16_t>(
+        1024u + qnet::secureRandom64(degraded) % (65535u - 1024u));
+}
+
 void AutopunchSession::configure(uint16_t localPort, const Endpoint& relay) {
     reset();
     _localPort = localPort;
@@ -24,6 +31,7 @@ void AutopunchSession::configure(uint16_t localPort, const Endpoint& relay) {
 void AutopunchSession::reset() {
     _configured = false;
     _localPort = 0;
+    _alias = 0;
     _relay = Endpoint{};
     _haveTarget = false;
     _targetIpv4 = 0;
@@ -57,6 +65,10 @@ bool AutopunchSession::sendRegister(SendFn send, void* context) {
     if (!encodeRegister(_localPort, packet)) return false;
     if (!send(context, _relay, packet, sizeof(packet))) return false;
     ++_stats.registersSent;
+    if (_alias != 0 && encodeRegister(_alias, packet)
+        && send(context, _relay, packet, sizeof(packet))) {
+        ++_stats.aliasRegistersSent;
+    }
     return true;
 }
 
@@ -106,7 +118,8 @@ void AutopunchSession::service(SendFn send, void* context, uint64_t nowMs) {
         }
     }
 
-    if (_haveTarget && !_havePeerMapping
+    // one answer may name a socket nobody reads: keep asking until the peer itself is heard
+    if (_haveTarget && !_peerReachable
         && due(_lookupSentOnce, _lastLookupMs, nowMs, kLookupIntervalMs)) {
         if (sendLookup(send, context)) {
             _lookupSentOnce = true;
@@ -182,6 +195,12 @@ bool AutopunchSession::handleInbound(const uint8_t* bytes, size_t length,
     if (_haveTarget && !exactTargetIp) {
         ++_stats.mappingsRejected;
         ++_stats.mappingTargetMismatches;
+        return true;
+    }
+    // both players behind one router: the relay hands the asker its own address back
+    if (_haveTarget && mapping.internalPort == _localPort) {
+        ++_stats.mappingsRejected;
+        ++_stats.ownMappingsRejected;
         return true;
     }
     if (_haveTarget && !exactInternalTarget && externalPortAlias)

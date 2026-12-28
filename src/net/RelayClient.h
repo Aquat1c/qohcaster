@@ -82,6 +82,10 @@ bool generateRoomId(RoomId& out, std::string* error = nullptr,
 
 bool deriveEndpointRoomId(const Endpoint& advertisedHost, RoomId& out);
 
+bool discoverObservedAddress(const Endpoint& relayServer, uint64_t timeoutMs,
+                             Endpoint& observed,
+                             std::string* error = nullptr);
+
 class RelayPairClient {
 public:
     bool begin(TcpConn& conn,

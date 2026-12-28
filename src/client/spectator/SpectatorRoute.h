@@ -166,6 +166,8 @@ struct SpectateTarget {
     unsigned punchIntervalMs = 125;
     unsigned directRaceMs = 3000;
 
+    std::function<void()> onHostApprovalPending;
+
     qnetplay::spectator::SessionIdentity identity() const;
 };
 
@@ -211,6 +213,7 @@ enum class ControlOutcome : uint8_t {
     Expired = 7,
     RateLimited = 8,
     Error = 9,
+    Pending = 10,
 };
 
 struct ControlAnswer {

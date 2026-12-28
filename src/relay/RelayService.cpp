@@ -179,6 +179,21 @@ EndpointKey endpointKey(const sockaddr_in& endpoint) {
     };
 }
 
+// the host's clock stamps the pass and the relay's clock judges it
+constexpr uint64_t kPassClockAllowanceSeconds = 120;
+
+bool passExpired(const uint64_t expiryUnix, const uint64_t nowUnix) {
+    return nowUnix >= expiryUnix
+        && nowUnix - expiryUnix >= kPassClockAllowanceSeconds;
+}
+
+bool passLivesTooLong(const uint64_t expiryUnix, const uint64_t nowUnix,
+                      const uint64_t maximumLifetimeSeconds) {
+    return expiryUnix > nowUnix
+        && expiryUnix - nowUnix
+            > maximumLifetimeSeconds + kPassClockAllowanceSeconds;
+}
+
 bool sameEndpoint(const sockaddr_in& left, const sockaddr_in& right) {
     return left.sin_addr.s_addr == right.sin_addr.s_addr
         && left.sin_port == right.sin_port;
@@ -260,9 +275,9 @@ public:
 
         qnetplay::spectator::SpectatorGrantKey key{};
         std::memcpy(key.data(), request.key, key.size());
+        // the service already judged the expiry with its clock allowance: a second strict check here refuses it again
         const auto verdict = qnetplay::spectator::verifyGrant(
-            key, grant, request.viewerId, request.sessionId,
-            static_cast<uint64_t>(std::time(nullptr)));
+            key, grant, request.viewerId, request.sessionId, 0u);
         switch (verdict) {
             case qnetplay::spectator::GrantVerdict::Ok:
                 return GrantVerdict::Accepted;
@@ -1655,14 +1670,14 @@ void RelayService::State::processSpectatorHello(
             rejectSpectator(*connection, hello, SpectatorStatus::Superseded);
             return;
         }
-        if (hello.expiryUnix <= nowUnix) {
+        if (passExpired(hello.expiryUnix, nowUnix)) {
             ++metrics.grantExpiredRejects;
             rejectSpectator(
                 *connection, hello, SpectatorStatus::GrantExpired);
             return;
         }
-        if (hello.expiryUnix - nowUnix
-            > config.maximumGrantLifetimeSeconds) {
+        if (passLivesTooLong(hello.expiryUnix, nowUnix,
+                             config.maximumGrantLifetimeSeconds)) {
             ++metrics.grantRejects;
             rejectSpectator(
                 *connection, hello, SpectatorStatus::GrantRejected);
@@ -2131,11 +2146,12 @@ TopologyStatus RelayService::State::admitTopologyNode(
     }
 
     const uint64_t nowUnix = wallUnixSeconds();
-    if (hello.expiryUnix <= nowUnix) {
+    if (passExpired(hello.expiryUnix, nowUnix)) {
         ++metrics.topologyGrantRejects;
         return fail(TopologyStatus::GrantExpired);
     }
-    if (hello.expiryUnix - nowUnix > config.maximumGrantLifetimeSeconds) {
+    if (passLivesTooLong(hello.expiryUnix, nowUnix,
+                         config.maximumGrantLifetimeSeconds)) {
         ++metrics.topologyGrantRejects;
         return fail(TopologyStatus::GrantRejected);
     }
@@ -2150,7 +2166,7 @@ TopologyStatus RelayService::State::admitTopologyNode(
     request.authorityGeneration = hello.authorityGeneration;
     request.macLow = hello.macLow;
     request.macHigh = hello.macHigh;
-    request.nowUnix = nowUnix;
+    request.nowUnix = (std::min)(nowUnix, hello.expiryUnix - 1u);
     const TopologyGrantVerifier* const grantVerifier =
         topologyVerifier != nullptr
             ? topologyVerifier
@@ -3851,7 +3867,9 @@ void RelayService::State::cleanupExpired(const uint64_t now) {
         if (!lane.sourceRegistered) continue;
         for (const auto& viewerEntry : lane.viewers) {
             const ViewerState& viewer = viewerEntry.second;
-            if (viewer.expiryUnix != 0 && nowUnix >= viewer.expiryUnix) {
+            // the pass only opens the door: a viewer already receiving must not be cut when it runs out
+            if (!viewer.udpRegistered && viewer.expiryUnix != 0
+                && passExpired(viewer.expiryUnix, nowUnix)) {
                 expiredViewers.emplace_back(entry.first, viewer.viewerId);
             } else if (!viewer.udpRegistered
                 && elapsedSince(now, viewer.admittedMs)
@@ -3872,7 +3890,8 @@ void RelayService::State::cleanupExpired(const uint64_t now) {
         }
         for (auto it = lane.usedGrantIds.begin();
              it != lane.usedGrantIds.end();) {
-            if (nowUnix > it->second + config.maximumGrantLifetimeSeconds * 2u)
+            if (nowUnix > it->second + config.maximumGrantLifetimeSeconds * 2u
+                    + kPassClockAllowanceSeconds * 2u)
                 it = lane.usedGrantIds.erase(it);
             else
                 ++it;
@@ -3902,7 +3921,8 @@ void RelayService::State::cleanupExpired(const uint64_t now) {
         if (!lane.authorityRegistered) continue;
         for (const auto& nodeEntry : lane.nodes) {
             const NodeState& node = nodeEntry.second;
-            if (node.expiryUnix != 0 && nowUnix >= node.expiryUnix) {
+            if (!node.udpRegistered && node.expiryUnix != 0
+                && passExpired(node.expiryUnix, nowUnix)) {
                 expiredNodes.emplace_back(entry.first, node.nodeId);
             } else if (!node.udpRegistered
                 && elapsedSince(now, node.admittedMs)
@@ -3924,7 +3944,8 @@ void RelayService::State::cleanupExpired(const uint64_t now) {
         }
         for (auto it = lane.usedGrantIds.begin();
              it != lane.usedGrantIds.end();) {
-            if (nowUnix > it->second + config.maximumGrantLifetimeSeconds * 2u)
+            if (nowUnix > it->second + config.maximumGrantLifetimeSeconds * 2u
+                    + kPassClockAllowanceSeconds * 2u)
                 it = lane.usedGrantIds.erase(it);
             else
                 ++it;

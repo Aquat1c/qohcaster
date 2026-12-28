@@ -78,7 +78,8 @@ public:
     bool addLookupTarget(uint32_t targetIpv4NetworkOrder, uint16_t targetPort,
                          uint64_t nowMs);
 
-    bool addKnownPeer(const Endpoint& endpoint, uint64_t nowMs);
+    bool addKnownPeer(const Endpoint& endpoint, uint64_t nowMs,
+                      bool mayReplaceGuess = false);
 
     bool bindNode(const Endpoint& mappedEndpoint, PunchNodeId nodeId);
 
@@ -101,6 +102,7 @@ private:
     PunchMappingResult acceptMapping(const Mapping& mapping, uint64_t nowMs,
                                      PunchNodeId nodeId);
     size_t countForIpv4(uint32_t ipv4NetworkOrder) const;
+    bool evictGuess(uint32_t ipv4NetworkOrder);
     static bool due(uint64_t lastMs, uint64_t nowMs, uint64_t intervalMs);
 
     void serviceLookups(SendFn send, void* context, uint64_t nowMs);

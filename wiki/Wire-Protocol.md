@@ -4,7 +4,7 @@ The project speaks four separate wire formats. Each has its own magic, so a data
 
 | Format | Magic | Version | Used for | Defined in |
 |---|---|---|---|---|
-| Control | `Q99N` | `kProtocolVersion` 21 | the pre-game handshake between two casters | [Protocol.h](../src/net/Protocol.h) |
+| Control | `Q99N` | `kProtocolVersion` 22 | the pre-game handshake between two casters | [Protocol.h](../src/net/Protocol.h) |
 | Player link | `QNP5` | `kVersion` 15 | the in-game link between two game processes | [WireProtocol.h](../src/netplay/WireProtocol.h) |
 | Relay | `QRL1` | per record family | the relay service | [RelayProtocol.h](../src/net/RelayProtocol.h), see [Relay](Relay.md) |
 | Hole punch | none | none | the public punch helper | [Autopunch.h](../src/net/Autopunch.h), see [Networking and NAT](Networking-and-NAT.md) |
@@ -68,6 +68,7 @@ Each of these is a reason a peer on an older version is refused:
 - The joiner sends a route-bound `TuningProposal` before either player's final confirmation, so both settings screens can open at the same time.
 - `TuningProposal` and `RouteCommit` carry each side's `requiredFrames`: the one-way input age at the mean round trip (the physical floor), 0 when there is no evidence. Each side floors its delay and rollback against the worse of the two (see [Rollback and pacing](Rollback-and-Pacing.md)).
 - Delay is validated against 15 and rollback against 30.
+- A host that asks before letting someone watch answers `SPECTATE_ADMISSION_PENDING` and the viewer asks again. An older viewer reads that answer as a refusal.
 - `ClientIntent` carries `spectatorDataPort`, the UDP port the viewer's spectator socket is bound to, so the source can look that registration up on the punch helper. It is zero for every non-spectate intent.
 
 ### Selected structs
@@ -126,6 +127,7 @@ How each is driven is on [Player link](Player-Link.md).
 - The sender's simulation frontier in `Inputs`.
 - The authenticated route probe pair.
 - The exact-boundary `SessionEvent` channel with host-sequenced stages.
+- Route id 253 is reserved for keep-warm probes. They hold the chosen route open between route setup and the first match packet and are never counted as ping samples.
 - Self-describing terminal failures: `Disconnect` carries a validated reason text and a stable reason id.
 - The complete simulation-content identity in Hello and HelloAck.
 - The rematch advertisement and the session-event kinds up to 4: PauseSet, TerminateSession, RematchCommit, RematchDecline, ReturnToCharacterSelect. An unknown kind is rejected on encode and decode.

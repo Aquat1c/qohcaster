@@ -13,8 +13,8 @@ namespace qnetplay::spectator {
 
 constexpr uint32_t kSpectatorMagic = 0x31505351u;
 constexpr uint16_t kLegacySpectatorVersion = 3;
-constexpr uint16_t kPreviousSpectatorVersion = 4;
-constexpr uint16_t kSpectatorVersion = 5;
+constexpr uint16_t kPreviousSpectatorVersion = 5;
+constexpr uint16_t kSpectatorVersion = 6;
 constexpr size_t kSpectatorHeaderSize = 56;
 constexpr size_t kMaxSpectatorDatagramSize = 1200;
 // raising this needs gamestart (56 + 280 + metadata) re-checked against the datagram ceiling: there is no truncation path

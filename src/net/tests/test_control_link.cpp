@@ -7,6 +7,7 @@
 
 #include <cstring>
 #include <string>
+#include <thread>
 #include <vector>
 
 using qnet::ControlLink;
@@ -608,6 +609,123 @@ QNP_TEST(ControlListenerReleasesASlotWhenAConversationEnds) {
     QNP_CHECK(listener.isOpen());
 }
 
+QNP_TEST(ControlListenerFreesTheSlotOfADialerThatGaveUp) {
+    NetInit net;
+    UdpSock hostSocket, goneSocket, liveSocket;
+    QNP_REQUIRE(hostSocket.open(0));
+    QNP_REQUIRE(goneSocket.open(0));
+    QNP_REQUIRE(liveSocket.open(0));
+    Endpoint hostEp{};
+    QNP_REQUIRE(loopback(hostSocket.boundPort(), hostEp));
+
+    qnet::UdpControlListener listener;
+    listener.open(hostSocket);
+    UdpControlLink gone, live;
+    gone.startClient(goneSocket, hostEp, qnet::nowUs() / 1000ull);
+    live.startClient(liveSocket, hostEp, qnet::nowUs() / 1000ull);
+    const uint64_t startUs = qnet::nowUs();
+    while (qnet::nowUs() - startUs < 3000000ull
+           && !(gone.established() && live.established())) {
+        listener.pump(1);
+        ControlLink::Received rx;
+        gone.recvMsgEx(rx, 1);
+        live.recvMsgEx(rx, 1);
+    }
+    QNP_REQUIRE(listener.liveLinks() == 2);
+    gone.close();
+
+    const uint64_t goneUs = qnet::nowUs();
+    while (qnet::nowUs() - goneUs
+           < (qnet::kLinkUnclaimedIdleMs + 1000ull) * 1000ull) {
+        listener.pump(5);
+        ControlLink::Received rx;
+        live.recvMsgEx(rx, 5);
+    }
+    QNP_CHECK(listener.liveLinks() == 1);
+    UdpControlLink* served = listener.acceptOne();
+    QNP_REQUIRE(served != nullptr);
+    QNP_CHECK(ntohs(served->peer().sa.sin_port) == liveSocket.boundPort());
+}
+
+QNP_TEST(ClosingOneListenerLinkLeavesOtherPeersPacketsAlone) {
+    NetInit net;
+    UdpSock hostSocket, leavingSocket, stayingSocket;
+    QNP_REQUIRE(hostSocket.open(0));
+    QNP_REQUIRE(leavingSocket.open(0));
+    QNP_REQUIRE(stayingSocket.open(0));
+    Endpoint hostEp{};
+    QNP_REQUIRE(loopback(hostSocket.boundPort(), hostEp));
+
+    qnet::UdpControlListener listener;
+    listener.open(hostSocket);
+    UdpControlLink leaving;
+    leaving.startClient(leavingSocket, hostEp, qnet::nowUs() / 1000ull);
+    UdpControlLink* served = nullptr;
+    const uint64_t startUs = qnet::nowUs();
+    while (qnet::nowUs() - startUs < 3000000ull && served == nullptr) {
+        listener.pump(1);
+        ControlLink::Received rx;
+        leaving.recvMsgEx(rx, 1);
+        served = listener.acceptOne();
+    }
+    QNP_REQUIRE(served != nullptr);
+    const qnet::PingStats stats{};
+    QNP_CHECK(served->sendMsg(qnet::MSG_PING_STATS, &stats, sizeof(stats)));
+    leaving.close();
+
+    UdpControlLink staying;
+    staying.startClient(stayingSocket, hostEp, qnet::nowUs() / 1000ull);
+    served->closeGraceful(100);
+    listener.release(served);
+    QNP_CHECK(listener.liveLinks() == 1);
+}
+
+QNP_TEST(ControlLinkFlushWaitsForTheLastMessageToArrive) {
+    NetInit net;
+    UdpSock hostSocket, clientSocket;
+    QNP_REQUIRE(hostSocket.open(0));
+    QNP_REQUIRE(clientSocket.open(0));
+    Endpoint hostEp{};
+    QNP_REQUIRE(loopback(hostSocket.boundPort(), hostEp));
+    UdpControlLink host, client;
+    host.startHostListen(hostSocket, qnet::nowUs() / 1000ull);
+    client.startClient(clientSocket, hostEp, qnet::nowUs() / 1000ull);
+    QNP_REQUIRE(pumpUntil(host, client,
+        [&] { return host.established() && client.established(); }, 3000));
+
+    const qnet::PingStats stats{};
+    QNP_CHECK(client.flush(0));
+    QNP_CHECK(client.sendMsg(qnet::MSG_PING_STATS, &stats, sizeof(stats)));
+    QNP_CHECK(!client.flush(120));
+
+    std::thread peer([&] {
+        const uint64_t untilUs = qnet::nowUs() + 1000000ull;
+        ControlLink::Received rx;
+        while (qnet::nowUs() < untilUs
+               && host.recvMsgEx(rx, 20) != ControlLink::Rs::Msg) {}
+    });
+    QNP_CHECK(client.flush(1000));
+    peer.join();
+}
+
+QNP_TEST(AnOversizedDatagramDoesNotLookLikeADeadSocket) {
+    NetInit net;
+    UdpSock receiver, sender;
+    QNP_REQUIRE(receiver.open(0));
+    QNP_REQUIRE(sender.open(0));
+    Endpoint to{};
+    QNP_REQUIRE(loopback(receiver.boundPort(), to));
+    const std::vector<uint8_t> big(600, 1);
+    const uint8_t small = 7;
+    QNP_CHECK(sender.sendTo(to, big.data(), big.size()));
+    QNP_CHECK(sender.sendTo(to, &small, 1));
+    QNP_CHECK(receiver.waitReadable(1000));
+    uint8_t buffer[64];
+    Endpoint from{};
+    QNP_CHECK(receiver.recvFrom(buffer, sizeof(buffer), from) == 1);
+    QNP_CHECK(buffer[0] == 7);
+}
+
 QNP_TEST(ControlListenerIgnoresJunkWithoutSpendingASlot) {
     NetInit net;
     UdpSock hostSocket, senderSocket;
@@ -1140,4 +1258,213 @@ QNP_TEST(DialControlLinkLearnsShiftedPortProbeAndConnects) {
     QNP_CHECK(error.empty());
     QNP_CHECK(joiner.established());
     QNP_CHECK(joiner.peer().sa.sin_port == htons(shiftedHostSocket.boundPort()));
+}
+
+namespace {
+
+struct TwoPathNat {
+    UdpSock advertised, punched, viaAdvertised, viaPunched;
+    Endpoint host{}, joiner{};
+    bool repliesLeaveThePunchedPort = false;
+    bool punchedPortDropsTheJoiner = false;
+    bool punchedSourceDropsTheHost = false;
+    bool advertisedPathDead = false;
+
+    bool open(const Endpoint& hostEp, const Endpoint& joinerEp) {
+        host = hostEp;
+        joiner = joinerEp;
+        return advertised.open(0) && punched.open(0) && viaAdvertised.open(0)
+            && viaPunched.open(0);
+    }
+
+    static void forward(UdpSock& in, UdpSock& out, const Endpoint& to,
+                        bool drop = false) {
+        uint8_t buffer[2048];
+        Endpoint from{};
+        for (;;) {
+            const int n = in.recvFrom(buffer, sizeof(buffer), from);
+            if (n <= 0) return;
+            if (!drop) out.sendTo(to, buffer, static_cast<size_t>(n));
+        }
+    }
+
+    void pump() {
+        forward(advertised, viaAdvertised, host, advertisedPathDead);
+        forward(punched, viaPunched, host, punchedPortDropsTheJoiner);
+        forward(viaAdvertised,
+                repliesLeaveThePunchedPort ? punched : advertised, joiner,
+                advertisedPathDead);
+        forward(viaPunched, punched, joiner, punchedSourceDropsTheHost);
+    }
+};
+
+void negotiateThroughTwoPaths(bool repliesLeaveThePunchedPort,
+                              bool punchedPortDropsTheJoiner = false,
+                              bool punchedSourceDropsTheHost = false) {
+    NetInit net;
+    UdpSock hostSocket, joinerSocket;
+    QNP_REQUIRE(hostSocket.open(0));
+    QNP_REQUIRE(joinerSocket.open(0));
+    Endpoint hostEp{}, joinerEp{};
+    QNP_REQUIRE(loopback(hostSocket.boundPort(), hostEp));
+    QNP_REQUIRE(loopback(joinerSocket.boundPort(), joinerEp));
+    TwoPathNat nat;
+    nat.repliesLeaveThePunchedPort = repliesLeaveThePunchedPort;
+    nat.punchedPortDropsTheJoiner = punchedPortDropsTheJoiner;
+    nat.punchedSourceDropsTheHost = punchedSourceDropsTheHost;
+    QNP_REQUIRE(nat.open(hostEp, joinerEp));
+    Endpoint advertisedEp{}, punchedEp{};
+    QNP_REQUIRE(loopback(nat.advertised.boundPort(), advertisedEp));
+    QNP_REQUIRE(loopback(nat.punched.boundPort(), punchedEp));
+
+    qnet::UdpControlListener listener;
+    listener.open(hostSocket);
+    UdpControlLink joiner;
+    joiner.startClient(joinerSocket, advertisedEp, qnet::nowUs() / 1000ull);
+    QNP_CHECK(joiner.addHelloTarget(punchedEp));
+
+    UdpControlLink* served = nullptr;
+    bool joinerGotVersion = false, hostGotVersion = false, joinerGotReply = false;
+    const qnet::VersionConfig version{ qnet::kProtocolVersion };
+    const uint64_t deadlineUs = qnet::nowUs() + 4000000ull;
+    while (qnet::nowUs() < deadlineUs && !joinerGotReply) {
+        nat.pump();
+        listener.pump(1);
+        nat.pump();
+        if (served == nullptr && (served = listener.acceptOne()) != nullptr)
+            QNP_CHECK(served->sendMsg(qnet::MSG_VERSION_CONFIG, &version,
+                                      sizeof(version)));
+        ControlLink::Received rx;
+        if (joiner.recvMsgEx(rx, 1) == ControlLink::Rs::Msg) {
+            if (!joinerGotVersion) {
+                joinerGotVersion = true;
+                QNP_CHECK(joiner.sendMsg(qnet::MSG_VERSION_CONFIG, &version,
+                                         sizeof(version)));
+            } else {
+                joinerGotReply = rx.type == qnet::MSG_PING_STATS;
+            }
+        }
+        if (served != nullptr && !hostGotVersion
+            && served->recvMsgEx(rx, 1) == ControlLink::Rs::Msg) {
+            hostGotVersion = true;
+            const qnet::PingStats stats{};
+            QNP_CHECK(served->sendMsg(qnet::MSG_PING_STATS, &stats,
+                                      sizeof(stats)));
+        }
+    }
+    QNP_CHECK(joinerGotVersion);
+    QNP_CHECK(hostGotVersion);
+    QNP_CHECK(joinerGotReply);
+    QNP_CHECK(listener.liveLinks() == 1);
+    QNP_CHECK(listener.acceptOne() == nullptr);
+}
+
+}
+
+QNP_TEST(ControlListenerServesOneJoinerThatArrivesFromTwoSourcePorts) {
+    negotiateThroughTwoPaths(true);
+}
+
+QNP_TEST(ControlListenerServesOneJoinerWhoseRepliesUseTwoPorts) {
+    negotiateThroughTwoPaths(false);
+}
+
+QNP_TEST(ControlLinkSurvivesWhenTheAnsweringPortOnlyWorksOneWay) {
+    negotiateThroughTwoPaths(true, true);
+}
+
+QNP_TEST(ControlLinkSurvivesWhenOnlyTheFirstSourceCanBeAnswered) {
+    negotiateThroughTwoPaths(false, false, true);
+}
+
+QNP_TEST(ControlLinkSurvivesWhenThePathItStartedOnDies) {
+    NetInit net;
+    UdpSock hostSocket, joinerSocket;
+    QNP_REQUIRE(hostSocket.open(0));
+    QNP_REQUIRE(joinerSocket.open(0));
+    Endpoint hostEp{}, joinerEp{}, advertisedEp{}, punchedEp{};
+    QNP_REQUIRE(loopback(hostSocket.boundPort(), hostEp));
+    QNP_REQUIRE(loopback(joinerSocket.boundPort(), joinerEp));
+    TwoPathNat nat;
+    QNP_REQUIRE(nat.open(hostEp, joinerEp));
+    QNP_REQUIRE(loopback(nat.advertised.boundPort(), advertisedEp));
+    QNP_REQUIRE(loopback(nat.punched.boundPort(), punchedEp));
+
+    qnet::UdpControlListener listener;
+    listener.open(hostSocket);
+    UdpControlLink joiner;
+    joiner.startClient(joinerSocket, advertisedEp, qnet::nowUs() / 1000ull);
+    QNP_CHECK(joiner.addHelloTarget(punchedEp));
+
+    UdpControlLink* served = nullptr;
+    ControlLink::Received rx;
+    const auto turn = [&]() {
+        nat.pump();
+        listener.pump(1);
+        nat.pump();
+        if (served == nullptr) served = listener.acceptOne();
+        return joiner.recvMsgEx(rx, 1);
+    };
+    const uint64_t joinUs = qnet::nowUs();
+    while (qnet::nowUs() - joinUs < 3000000ull
+           && (served == nullptr || !joiner.established())) {
+        turn();
+    }
+    QNP_REQUIRE(served != nullptr);
+    QNP_REQUIRE(joiner.established());
+    const uint64_t settleUs = qnet::nowUs();
+    while (qnet::nowUs() - settleUs < 300000ull) turn();
+    QNP_REQUIRE(joiner.peer() == advertisedEp);
+
+    nat.advertisedPathDead = true;
+    const qnet::VersionConfig version{ qnet::kProtocolVersion };
+    QNP_REQUIRE(served->sendMsg(qnet::MSG_VERSION_CONFIG, &version,
+                                sizeof(version)));
+    bool arrived = false;
+    const uint64_t deadUs = qnet::nowUs();
+    while (!arrived && qnet::nowUs() - deadUs < 3000000ull)
+        arrived = turn() == ControlLink::Rs::Msg;
+    QNP_CHECK(arrived);
+}
+
+QNP_TEST(ControlListenerDoesNotServeADialerThatWentSilentFirst) {
+    NetInit net;
+    UdpSock hostSocket, goneSocket, liveSocket;
+    QNP_REQUIRE(hostSocket.open(0));
+    QNP_REQUIRE(goneSocket.open(0));
+    QNP_REQUIRE(liveSocket.open(0));
+    Endpoint hostEp{};
+    QNP_REQUIRE(loopback(hostSocket.boundPort(), hostEp));
+
+    qnet::UdpControlListener listener;
+    listener.open(hostSocket);
+    int ticks = 0;
+    listener.setTick([&ticks]() { ++ticks; });
+    UdpControlLink gone, live;
+    gone.startClient(goneSocket, hostEp, qnet::nowUs() / 1000ull);
+    const uint64_t startUs = qnet::nowUs();
+    while (qnet::nowUs() - startUs < 3000000ull && !gone.established()) {
+        listener.pump(1);
+        ControlLink::Received rx;
+        gone.recvMsgEx(rx, 1);
+    }
+    QNP_REQUIRE(gone.established());
+    gone.close();
+    live.startClient(liveSocket, hostEp, qnet::nowUs() / 1000ull);
+
+    const uint64_t goneUs = qnet::nowUs();
+    while (qnet::nowUs() - goneUs
+           < (qnet::kLinkAcceptSilenceMs + 500ull) * 1000ull) {
+        listener.pump(5);
+        ControlLink::Received rx;
+        live.recvMsgEx(rx, 5);
+    }
+    UdpControlLink* served = listener.acceptOne();
+    QNP_REQUIRE(served != nullptr);
+    QNP_CHECK(ntohs(served->peer().sa.sin_port) == liveSocket.boundPort());
+
+    const int before = ticks;
+    ControlLink::Received rx;
+    served->recvMsgEx(rx, 20);
+    QNP_CHECK(ticks > before);
 }

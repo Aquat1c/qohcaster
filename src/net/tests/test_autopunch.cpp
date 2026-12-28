@@ -306,6 +306,114 @@ QNP_TEST(AutopunchSessionOnlyTrustsMappingsFromTheRelay) {
     QNP_CHECK(session.stats().mappingsReceived == 1u);
 }
 
+namespace {
+
+struct LastSocketRelay {
+    struct Entry { uint32_t ip; uint16_t internalPort; uint16_t natPort; };
+    std::vector<Entry> entries;
+
+    void announce(uint32_t ip, uint16_t internalPort, uint16_t natPort) {
+        for (Entry& e : entries) {
+            if (e.ip == ip && e.internalPort == internalPort) {
+                e.natPort = natPort;
+                return;
+            }
+        }
+        entries.push_back({ ip, internalPort, natPort });
+    }
+
+    void deliver(const Recorder& rec, uint32_t ip, uint16_t natPort) {
+        for (const Recorder::Sent& s : rec.sent) {
+            if (s.bytes.size() < 2) continue;
+            announce(ip, static_cast<uint16_t>((s.bytes[0] << 8) | s.bytes[1]),
+                     natPort);
+        }
+    }
+
+    std::vector<uint8_t> answer(uint32_t ip) const {
+        const Entry* last = nullptr;
+        for (const Entry& e : entries) if (e.ip == ip) last = &e;
+        if (last == nullptr) return {};
+        std::vector<uint8_t> out(8);
+        out[0] = static_cast<uint8_t>(last->internalPort >> 8);
+        out[1] = static_cast<uint8_t>(last->internalPort);
+        out[2] = static_cast<uint8_t>(last->natPort >> 8);
+        out[3] = static_cast<uint8_t>(last->natPort);
+        std::memcpy(&out[4], &ip, sizeof(ip));
+        return out;
+    }
+};
+
+}
+
+QNP_TEST(AutopunchRehostedSocketIsTheOneTheRelayNames) {
+    const Endpoint relay = makeEndpoint(ipv4Of(65, 108, 63, 185), 14763u);
+    const uint32_t hostIp = ipv4Of(198, 51, 100, 7);
+    LastSocketRelay server;
+    server.announce(hostIp, 10800u, 7448u);
+    server.announce(hostIp, 10801u, 7449u);
+
+    AutopunchSession host;
+    host.configure(10800u, relay);
+    host.setAlias(23456u);
+    Recorder hosted;
+    host.service(&Recorder::send, &hosted, 1000u);
+    server.deliver(hosted, hostIp, 7448u);
+
+    AutopunchSession joiner;
+    joiner.configure(54000u, relay);
+    joiner.setTarget(hostIp, 10800u);
+    const std::vector<uint8_t> answer = server.answer(hostIp);
+    QNP_CHECK(joiner.handleInbound(answer.data(), answer.size(), relay, 10u));
+    QNP_REQUIRE(joiner.havePeerMapping());
+    QNP_CHECK(ntohs(joiner.peerMapping().sa.sin_port) == 7448u);
+}
+
+QNP_TEST(AutopunchSessionKeepsAskingUntilThePeerIsHeard) {
+    const Endpoint relay = makeEndpoint(ipv4Of(65, 108, 63, 185), 14763u);
+    const uint32_t hostIp = ipv4Of(198, 51, 100, 7);
+    AutopunchSession session;
+    session.configure(54000u, relay);
+    session.setTarget(hostIp, 10800u);
+    Recorder rec;
+    session.service(&Recorder::send, &rec, 1000u);
+
+    LastSocketRelay server;
+    server.announce(hostIp, 10801u, 7449u);
+    std::vector<uint8_t> answer = server.answer(hostIp);
+    QNP_CHECK(session.handleInbound(answer.data(), answer.size(), relay, 1010u));
+    session.service(&Recorder::send, &rec,
+                    1000u + qnet::autopunch::kLookupIntervalMs);
+    QNP_CHECK(rec.countOfSize(qnet::autopunch::kLookupBytes) == 2u);
+
+    server.announce(hostIp, 10800u, 7448u);
+    answer = server.answer(hostIp);
+    QNP_CHECK(session.handleInbound(answer.data(), answer.size(), relay, 2010u));
+    QNP_CHECK(ntohs(session.peerMapping().sa.sin_port) == 7448u);
+
+    const uint8_t punch = qnet::autopunch::kPunchByte;
+    QNP_CHECK(session.handleInbound(&punch, 1, makeEndpoint(hostIp, 7448u),
+                                    2020u));
+    QNP_CHECK(session.peerReachable());
+    session.service(&Recorder::send, &rec, 9000u);
+    QNP_CHECK(rec.countOfSize(qnet::autopunch::kLookupBytes) == 2u);
+}
+
+QNP_TEST(AutopunchSessionIgnoresItsOwnAddressComingBack) {
+    const Endpoint relay = makeEndpoint(ipv4Of(65, 108, 63, 185), 14763u);
+    const uint32_t sharedIp = ipv4Of(198, 51, 100, 7);
+    AutopunchSession session;
+    session.configure(54000u, relay);
+    session.setTarget(sharedIp, 10800u);
+    LastSocketRelay server;
+    server.announce(sharedIp, 10800u, 7448u);
+    server.announce(sharedIp, 54000u, 9001u);
+    const std::vector<uint8_t> answer = server.answer(sharedIp);
+    QNP_CHECK(session.handleInbound(answer.data(), answer.size(), relay, 10u));
+    QNP_CHECK(!session.havePeerMapping());
+    QNP_CHECK(session.stats().ownMappingsRejected == 1u);
+}
+
 QNP_TEST(AutopunchSessionAcceptsRelaySelectedSidecarOnTheTargetHost) {
     const Endpoint relay = makeEndpoint(ipv4Of(65, 108, 63, 185), 14763u);
     const uint32_t hostIp = ipv4Of(198, 51, 100, 7);
@@ -607,6 +715,59 @@ QNP_TEST(AutopunchPeerSetFailsClosedAndBoundsSameNatPeers) {
                                             20u, result));
     QNP_CHECK(result == PunchMappingResult::RejectedPerIpCapacity);
     QNP_CHECK(peers.size() == kMaxSourcePunchPeersPerIpv4);
+}
+
+QNP_TEST(AutopunchPeerSetRelayMappingReplacesTheOldestGuessAtTheCap) {
+    const Endpoint relay = makeEndpoint(ipv4Of(65, 108, 63, 185), 14763u);
+    const uint32_t viewerIp = ipv4Of(203, 0, 113, 20);
+    AutopunchPeerSet peers;
+    peers.configure(relay);
+    for (uint16_t i = 0; i < kMaxSourcePunchPeersPerIpv4; ++i) {
+        QNP_REQUIRE(peers.addKnownPeer(
+            makeEndpoint(viewerIp, static_cast<uint16_t>(7000u + i)),
+            10u + i));
+    }
+
+    uint8_t wire[kMappingBytes] = {};
+    encodeMappingFixture(7500u, 48000u, viewerIp, wire);
+    PunchMappingResult result{};
+    QNP_REQUIRE(peers.handleInboundMapping(wire, sizeof(wire), relay, 30u,
+                                           result));
+    QNP_CHECK(result == PunchMappingResult::AcceptedNew);
+    QNP_CHECK(peers.size() == kMaxSourcePunchPeersPerIpv4);
+    QNP_CHECK(peers.find(makeEndpoint(viewerIp, 48000u)) != nullptr);
+    QNP_CHECK(peers.find(makeEndpoint(viewerIp, 7000u)) == nullptr);
+    QNP_CHECK(peers.find(makeEndpoint(viewerIp, 7001u)) != nullptr);
+}
+
+QNP_TEST(AutopunchPeerSetOnlyADataPortSeedMayReplaceAGuess) {
+    const Endpoint relay = makeEndpoint(ipv4Of(65, 108, 63, 185), 14763u);
+    const uint32_t viewerIp = ipv4Of(203, 0, 113, 20);
+    AutopunchPeerSet peers;
+    peers.configure(relay);
+    for (uint16_t i = 0; i < kMaxSourcePunchPeersPerIpv4; ++i) {
+        QNP_REQUIRE(peers.addKnownPeer(
+            makeEndpoint(viewerIp, static_cast<uint16_t>(7000u + i)),
+            10u + i));
+    }
+    const Endpoint next = makeEndpoint(viewerIp, 7100u);
+    QNP_CHECK(!peers.addKnownPeer(next, 30u));
+    QNP_CHECK(peers.find(next) == nullptr);
+    QNP_CHECK(peers.addKnownPeer(next, 31u, true));
+    QNP_CHECK(peers.find(next) != nullptr);
+
+    AutopunchPeerSet mapped;
+    mapped.configure(relay);
+    for (uint16_t i = 0; i < kMaxSourcePunchPeersPerIpv4; ++i) {
+        uint8_t wire[kMappingBytes] = {};
+        encodeMappingFixture(static_cast<uint16_t>(7501u + i),
+                             static_cast<uint16_t>(48127u + i), viewerIp,
+                             wire);
+        PunchMappingResult result{};
+        QNP_REQUIRE(mapped.handleInboundMapping(wire, sizeof(wire), relay,
+                                                10u + i, result));
+    }
+    QNP_CHECK(!mapped.addKnownPeer(next, 30u, true));
 }
 
 QNP_TEST(AutopunchSelectPortSweepTargetsRotatesAndClamps) {

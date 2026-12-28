@@ -212,9 +212,12 @@ SourceViewerSnapshot SpectatorSource::snapshotOf(const Viewer& viewer) const {
     snapshot.phaseEnteredMs = viewer.phaseEnteredMs;
     ArchiveExtent extent{};
     if (_archive.extent(viewer.gameId, extent)) {
-        snapshot.caughtUp =
-            viewer.acknowledgedNext >= extent.nextRecord
-            && viewer.acknowledgedNextEvent >= extent.nextEvent;
+        // a viewer held at a jump plan has all it may have: judged by the live edge it is dropped for no progress
+        snapshot.caughtUp = viewer.jumpPlanActive
+            ? (viewer.acknowledgedNext >= viewer.prefixEndRecord
+               && viewer.acknowledgedNextEvent >= viewer.prefixEndEvent)
+            : (viewer.acknowledgedNext >= extent.nextRecord
+               && viewer.acknowledgedNextEvent >= extent.nextEvent);
         snapshot.unackedRecords = viewer.acknowledgedNext < extent.nextRecord
             ? extent.nextRecord - viewer.acknowledgedNext
             : 0u;
@@ -321,7 +324,11 @@ IngressResult SpectatorSource::handleHello(EndpointId endpoint,
     const bool known = existing != _viewers.end();
     if (known) {
         const Viewer& viewer = existing->second;
-        if (viewer.endpoint != endpoint) {
+        // the caster greets first and the game continues through a path whose router may pick another port
+        const bool handshaking =
+            viewer.phase == SourceViewerPhase::AwaitingInitAck
+            && viewer.generation == hello.generation;
+        if (viewer.endpoint != endpoint && !handshaking) {
             return IngressResult::MigrationRejected;
         }
         if (qnet::frameAfter(viewer.generation, hello.generation)) {
@@ -407,8 +414,16 @@ IngressResult SpectatorSource::handleHello(EndpointId endpoint,
                               IngressResult::ResumeMismatch);
             }
             viewer.lastActivityMs = nowMs;
-            if (viewer.phase == SourceViewerPhase::AwaitingInitAck)
+            if (viewer.phase == SourceViewerPhase::AwaitingInitAck) {
+                viewer.endpoint = endpoint;
                 viewer.handshakeSent = false;
+                // the caster greets first and the game seconds later: count the deadline from the game
+                if (nowMs >= viewer.handshakeStartedMs
+                    && nowMs - viewer.handshakeStartedMs
+                           <= kHandshakeRefreshWindowMs) {
+                    viewer.phaseEnteredMs = nowMs;
+                }
+            }
             return IngressResult::Accepted;
         }
 
@@ -434,6 +449,7 @@ IngressResult SpectatorSource::handleHello(EndpointId endpoint,
         viewer.heartbeatSent = false;
         viewer.eventSent = false;
         enterPhase(viewer, SourceViewerPhase::AwaitingInitAck, nowMs);
+        viewer.handshakeStartedMs = nowMs;
         viewer.lastActivityMs = nowMs;
         viewer.lastProgressMs = nowMs;
         viewer.lastRecordProgressMs = nowMs;
@@ -504,6 +520,7 @@ IngressResult SpectatorSource::handleHello(EndpointId endpoint,
     viewer.recordFastRepairPending = false;
     viewer.eventFastRepairPending = false;
     viewer.phaseEnteredMs = nowMs;
+    viewer.handshakeStartedMs = nowMs;
     if (hasJumpPlan) {
         viewer.jumpPlanActive = true;
         viewer.jumpPlanSent = false;
@@ -936,8 +953,9 @@ std::vector<SourceDatagram> SpectatorSource::pollOutbound(
         SourceRetirementReason reason = SourceRetirementReason::None;
         if (viewer.phase == SourceViewerPhase::Complete) {
             reason = SourceRetirementReason::Completed;
-        } else if (intervalElapsed(nowMs, viewer.lastActivityMs,
-                                   _config.idleTimeoutMs)) {
+        } else if (viewer.phase != SourceViewerPhase::AwaitingInitAck
+                   && intervalElapsed(nowMs, viewer.lastActivityMs,
+                                      _config.idleTimeoutMs)) {
             reason = SourceRetirementReason::Idle;
         } else if (viewer.phase == SourceViewerPhase::AwaitingInitAck
                    && intervalElapsed(nowMs, viewer.phaseEnteredMs,
@@ -969,11 +987,7 @@ std::vector<SourceDatagram> SpectatorSource::pollOutbound(
                         static_cast<size_t>(unackedRecords),
                         sizeof(ConfirmedRecord)),
                     saturatingMul(unackedEvents, sizeof(SetEvent)));
-                caughtUp = viewer.jumpPlanActive
-                    ? (viewer.acknowledgedNext >= viewer.prefixEndRecord
-                       && viewer.acknowledgedNextEvent >= viewer.prefixEndEvent)
-                    : (viewer.acknowledgedNext >= extent.nextRecord
-                       && viewer.acknowledgedNextEvent >= extent.nextEvent);
+                caughtUp = snapshotOf(viewer).caughtUp;
             }
             if (haveExtent) {
                 viewer.lagFloorRecords =
@@ -1147,7 +1161,7 @@ std::vector<SourceDatagram> SpectatorSource::pollOutbound(
                 if (viewer.jumpPlanActive
                     && (!viewer.jumpPlanSent
                         || intervalElapsed(nowMs, viewer.lastJumpPlanSendMs,
-                                           _config.retransmitMs))) {
+                                           kJumpPlanResendMs))) {
                     std::vector<uint8_t> payload;
                     if (encodePayload(viewer.jumpPlan, payload)
                         && appendEncoded(viewer.endpoint, id,
@@ -1497,6 +1511,11 @@ void SpectatorViewer::beginGeneration() {
     _activeNonce = viewerGenerationNonce(_viewerId, _generation);
 }
 
+void SpectatorViewer::noteJumpAnswerWithoutPlan(uint64_t nowMs) {
+    if (_onDemandJumpRequest && !_hasJumpPlan && _jumpAnswerSinceMs == 0)
+        _jumpAnswerSinceMs = nowMs;
+}
+
 void SpectatorViewer::clearValidatedParentRouteTransition() {
     _pendingValidatedParentRoute.reset();
 }
@@ -1558,6 +1577,10 @@ bool SpectatorViewer::begin(uint64_t requestedGameId) {
     _jumpCompleted = false;
     _onDemandJumpRequest = false;
     _onDemandJumpNoPlan = false;
+    _joinLatestGeneration = 0;
+    _onDemandGeneration = 0;
+    _jumpAnswerSinceMs = 0;
+    _unknownViewerResumes = 0;
     _hasJumpBase = false;
     _jumpBaseRecord = 0;
     _jumpBaseEvent = 0;
@@ -2137,12 +2160,11 @@ IngressResult SpectatorViewer::onDatagram(const uint8_t* bytes,
             if (_pending.size() > _config.maxReorderRecords)
                 return fail(IngressResult::ReorderOverflow);
 
+            const uint32_t receivedBefore = _receivedNext;
             const IngressResult drained = drainChain();
             if (drained != IngressResult::Accepted) return drained;
-            if (_onDemandJumpRequest && !_hasJumpPlan) {
-                _onDemandJumpRequest = false;
-                _onDemandJumpNoPlan = true;
-            }
+            if (_receivedNext != receivedBefore) _unknownViewerResumes = 0;
+            noteJumpAnswerWithoutPlan(nowMs);
             _ackDirty = true;
             _lastValidReceiveMs = nowMs;
             return IngressResult::Accepted;
@@ -2186,10 +2208,7 @@ IngressResult SpectatorViewer::onDatagram(const uint8_t* bytes,
             }
             const IngressResult drained = drainChain();
             if (drained != IngressResult::Accepted) return drained;
-            if (_onDemandJumpRequest && !_hasJumpPlan) {
-                _onDemandJumpRequest = false;
-                _onDemandJumpNoPlan = true;
-            }
+            noteJumpAnswerWithoutPlan(nowMs);
             _ackDirty = true;
             _lastValidReceiveMs = nowMs;
             return IngressResult::Accepted;
@@ -2248,10 +2267,7 @@ IngressResult SpectatorViewer::onDatagram(const uint8_t* bytes,
                 return IngressResult::WrongGame;
             _hasHeartbeat = true;
             _heartbeat = beat;
-            if (_onDemandJumpRequest && !_hasJumpPlan) {
-                _onDemandJumpRequest = false;
-                _onDemandJumpNoPlan = true;
-            }
+            noteJumpAnswerWithoutPlan(nowMs);
             _lastValidReceiveMs = nowMs;
             return IngressResult::Accepted;
         }
@@ -2271,18 +2287,12 @@ IngressResult SpectatorViewer::onDatagram(const uint8_t* bytes,
                 return IngressResult::BadPayload;
             if (plan.gameId != _start.gameId)
                 return IngressResult::WrongGame;
-            if (_jumpCompleted && !_onDemandJumpRequest) {
-                if (!_hasJumpPlan
-                    && plan.anchorEntryRecord == _helloResumeRecord
-                    && plan.targetGameRecord > _playbackNext) {
-                    _hasJumpPlan = true;
-                    _jumpPlan = plan;
-                    _onDemandJumpNoPlan = false;
-                    _lastValidReceiveMs = nowMs;
-                    return IngressResult::Accepted;
-                }
-                if (_jumpPlan != plan)
-                    return fail(IngressResult::ConflictingRecord);
+            const bool onDemand = _onDemandGeneration == _generation;
+            // a plan names no generation: a late one from an abandoned request must neither arm a jump nor end the stream
+            if (_joinLatestGeneration != _generation
+                || (onDemand
+                    && (plan.anchorEntryRecord != _helloResumeRecord
+                        || (_hasJumpPlan && _jumpPlan != plan)))) {
                 _lastValidReceiveMs = nowMs;
                 return IngressResult::Accepted;
             }
@@ -2321,7 +2331,7 @@ IngressResult SpectatorViewer::onDatagram(const uint8_t* bytes,
                 || !gameMatches) {
                 return IngressResult::InitMismatch;
             }
-            if (_phase == ViewerPhase::Complete
+            if ((_phase == ViewerPhase::Complete || _hasTerminal)
                 && reject.reason == RejectReason::UnknownViewer) {
                 return IngressResult::Accepted;
             }
@@ -2332,6 +2342,14 @@ IngressResult SpectatorViewer::onDatagram(const uint8_t* bytes,
                 _onDemandJumpNoPlan = true;
                 _lastValidReceiveMs = nowMs;
                 (void)resume();
+                return IngressResult::Accepted;
+            }
+            // the source dropped us but the stream is still ours: greet it again before giving up
+            if (reject.reason == RejectReason::UnknownViewer && _hasStart
+                && _unknownViewerResumes < kMaxUnknownViewerResumes
+                && resume()) {
+                ++_unknownViewerResumes;
+                _lastValidReceiveMs = nowMs;
                 return IngressResult::Accepted;
             }
             _hasReject = true;
@@ -2362,6 +2380,14 @@ std::vector<ViewerDatagram> SpectatorViewer::pollOutbound(
         || _phase == ViewerPhase::Failed
         || _phase == ViewerPhase::Detached) {
         return out;
+    }
+
+    if (_onDemandJumpRequest && _phase == ViewerPhase::Streaming
+        && _jumpAnswerSinceMs != 0
+        && intervalElapsed(nowMs, _jumpAnswerSinceMs, kJumpPlanGraceMs)) {
+        _onDemandJumpRequest = false;
+        _onDemandJumpNoPlan = true;
+        (void)resume();
     }
 
     if (_detachDirty) {
@@ -2419,6 +2445,8 @@ std::vector<ViewerDatagram> SpectatorViewer::pollOutbound(
             || _onDemandJumpRequest) {
             hello.flags |= kHelloFlagJoinLatest;
         }
+        if ((hello.flags & kHelloFlagJoinLatest) != 0)
+            _joinLatestGeneration = _generation;
         if (encodePayload(hello, payload)
             && appendEncoded(MessageType::Hello, payload, out)) {
             _helloSent = true;
@@ -2562,11 +2590,8 @@ void SpectatorViewer::cancelJumpRequest() {
     if (!_onDemandJumpRequest) return;
     _onDemandJumpRequest = false;
     _onDemandJumpNoPlan = false;
-    if (_phase == ViewerPhase::Connecting) {
-        (void)resume();
-    } else if (_phase == ViewerPhase::Streaming) {
-        _ackDirty = true;
-    }
+    // the source holds the stream at the requested point until a new generation arrives
+    (void)resume();
 }
 
 bool SpectatorViewer::requestJumpToLatest() {
@@ -2598,6 +2623,8 @@ bool SpectatorViewer::requestJumpToLatest() {
     _hasJumpPlan = false;
     _onDemandJumpRequest = true;
     _onDemandJumpNoPlan = false;
+    _onDemandGeneration = _generation;
+    _jumpAnswerSinceMs = 0;
     _helloSent = false;
     _lastHelloSendMs = 0;
     _initAckDirty = false;
@@ -2762,6 +2789,11 @@ IngressResult SpectatorViewer::commitPlaybackRecord(
     _hasPlaybackPostState = true;
     _playbackPostNextRecord = _playbackNext;
     _playbackPostStateHash = observedPostStateHash;
+    if (_hasJumpPlan && _playbackNext > _jumpPlan.anchorEntryRecord) {
+        // played past the only record it could start from: the source would hold the stream there for good
+        _hasJumpPlan = false;
+        if (_phase == ViewerPhase::Streaming) (void)resume();
+    }
 
     return completeTailIfVerified();
 }

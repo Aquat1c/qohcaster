@@ -906,8 +906,32 @@ bool configuredRelayServer(const Settings& settings, Endpoint& endpoint,
     return true;
 }
 
+struct HostPortMaps {
+    qnet::portmap::PortMapper control;
+    qnet::portmap::PortMapper spectator;
+    qnet::portmap::PortMapper match;
+};
+
+uint16_t sharedControlPort(const HostPortMaps* maps, uint16_t localPort) {
+    if (maps == nullptr) return localPort;
+    const qnet::portmap::MappingStatus status = maps->control.status();
+    return status.state == qnet::portmap::MappingState::Mapped
+            && status.externalPort != 0
+        ? status.externalPort : localPort;
+}
+
 // not the data socket: the game thread pumps that one and would eat the runtime barriers
 struct HostControlEndpoint {
+    static constexpr uint64_t kPunchHoldMs = 1500;
+    static constexpr uint64_t kPunchRetryMs = 10000;
+
+    struct PunchLookup {
+        std::atomic<bool> done{false};
+        bool ok = false;
+        Endpoint relay{};
+        std::string error;
+    };
+
     UdpSock socket;
     qnet::UdpControlListener listener;
     UdpSock sidecarControlSocket;
@@ -918,6 +942,10 @@ struct HostControlEndpoint {
     qnet::autopunch::AutopunchPeerSet punchPeers;
     bool punchReady = false;
     std::string punchStatus;
+    std::shared_ptr<PunchLookup> punchLookup;
+    uint64_t nextPunchLookupMs = 0;
+    uint64_t punchHoldUntilMs = 0;
+    std::shared_ptr<HostPortMaps> portMaps;
     uint64_t serviceCalls = 0;
     uint64_t nextServiceEvidenceMs = 0;
 
@@ -936,6 +964,8 @@ struct HostControlEndpoint {
             return false;
         }
         listener.open(socket);
+        // a negotiation pumps only its link: without the tick the relay forgets this host during a long settings screen
+        listener.setTick([this]() { servicePunch(); });
         listener.setForeignSink(
             [this](const uint8_t* bytes, size_t length, const Endpoint& from) {
                 const uint64_t nowMs = nowUs() / 1000ull;
@@ -981,20 +1011,76 @@ struct HostControlEndpoint {
         Endpoint relay{};
         std::string relayError;
         if (autopunchRelayEndpoint(relay, relayError)) {
-            punch.configure(advertisedPort, relay);
-            punchPeers.configure(relay);
-            punchReady = punch.configured() && punchPeers.configured();
-            punchStatus = punchReady
-                ? ("registered with " + std::string(qnet::autopunch::kRelayHost))
-                : std::string("could not register with the hole-punch relay");
+            armPunch(relay);
         } else {
             punchStatus = relayError;
+            nextPunchLookupMs = nowUs() / 1000ull + kPunchRetryMs;
         }
         QLOG("[host-control] listening on UDP %u punch=%d (%s)",
              static_cast<unsigned>(advertisedPort), punchReady ? 1 : 0,
              punchStatus.c_str());
         error.clear();
         return true;
+    }
+
+    void armPunch(const Endpoint& relay) {
+        punch.configure(socket.boundPort(), relay);
+        punch.setAlias(qnet::autopunch::randomAlias());
+        punchPeers.configure(relay);
+        punchReady = punch.configured() && punchPeers.configured();
+        punchStatus = punchReady
+            ? ("registered with " + std::string(qnet::autopunch::kRelayHost))
+            : std::string("could not register with the hole-punch relay");
+    }
+
+    void backToLobby() {
+        if (punchReady) punch.setAlias(qnet::autopunch::randomAlias());
+    }
+
+    void adoptPortMaps(std::shared_ptr<HostPortMaps> maps) {
+        portMaps = std::move(maps);
+        punchHoldUntilMs = nowUs() / 1000ull + kPunchHoldMs;
+    }
+
+    bool punchHeld(uint64_t nowMs) {
+        if (punchHoldUntilMs == 0) return false;
+        // a socket that already sent traffic may be mapped to that random port instead of the one requested
+        if (nowMs < punchHoldUntilMs && portMaps != nullptr
+            && portMaps->control.status().state
+                   == qnet::portmap::MappingState::Working) {
+            return true;
+        }
+        punchHoldUntilMs = 0;
+        return false;
+    }
+
+    void retryPunchLookup(uint64_t nowMs) {
+        if (punchLookup != nullptr) {
+            if (!punchLookup->done.load(std::memory_order_acquire)) return;
+            const std::shared_ptr<PunchLookup> finished =
+                std::move(punchLookup);
+            punchLookup.reset();
+            if (finished->ok) {
+                armPunch(finished->relay);
+                QLOG("[host-control] hole-punch relay reachable again");
+            } else {
+                punchStatus = finished->error;
+                nextPunchLookupMs = nowMs + kPunchRetryMs;
+            }
+            return;
+        }
+        if (nextPunchLookupMs == 0 || nowMs < nextPunchLookupMs) return;
+        auto lookup = std::make_shared<PunchLookup>();
+        try {
+            std::thread([lookup] {
+                lookup->ok = autopunchRelayEndpoint(lookup->relay,
+                                                    lookup->error);
+                lookup->done.store(true, std::memory_order_release);
+            }).detach();
+            punchLookup = std::move(lookup);
+        } catch (...) {
+            nextPunchLookupMs = nowMs + kPunchRetryMs;
+        }
     }
 
     bool openSidecarControlIngress(UdpSock& source, std::string& warning) {
@@ -1055,6 +1141,20 @@ struct HostControlEndpoint {
         sidecarControlListener.release(link);
     }
 
+    void servicePunch() {
+        const uint64_t nowMs = nowUs() / 1000ull;
+        if (!punchReady) retryPunchLookup(nowMs);
+        if (!punchReady || punchHeld(nowMs)) return;
+        const auto send =
+            [](void* context, const Endpoint& destination,
+               const void* bytes, size_t length) -> bool {
+                return static_cast<UdpSock*>(context)->sendTo(
+                    destination, bytes, length);
+            };
+        punch.service(send, &socket, nowMs);
+        punchPeers.service(send, &socket, nowMs);
+    }
+
     void service(int waitMs = 0) {
         const uint64_t nowMs = nowUs() / 1000ull;
         ++serviceCalls;
@@ -1082,16 +1182,6 @@ struct HostControlEndpoint {
                      sidecarControlListener.helloDatagramsReceived()),
                  sidecarControlListener.liveLinks());
             nextServiceEvidenceMs = nowMs + 5000ull;
-        }
-        if (punchReady) {
-            const auto send =
-                [](void* context, const Endpoint& destination,
-                   const void* bytes, size_t length) -> bool {
-                    return static_cast<UdpSock*>(context)->sendTo(
-                        destination, bytes, length);
-                };
-            punch.service(send, &socket, nowMs);
-            punchPeers.service(send, &socket, nowMs);
         }
         listener.pump(waitMs);
         if (sidecarControlIngress) sidecarControlListener.pump(0);
@@ -1213,59 +1303,20 @@ bool automaticRelayOptions(const Settings& settings,
     return true;
 }
 
-bool discoverObservedHostEndpoint(const Settings& settings,
-                                  const Endpoint& relayServer,
+bool discoverObservedHostEndpoint(const Endpoint& relayServer,
                                   Endpoint& observed,
                                   std::string& error) {
-    (void)settings;
-    qnet::relay::RoomId discoveryRoom{};
-    bool degradedRandom = false;
-    if (!qnet::relay::generateRoomId(discoveryRoom, &error, &degradedRandom)) {
-        if (error.empty()) error = "could not generate a discovery room";
+    if (!qnet::relay::discoverObservedAddress(relayServer, 5000u, observed,
+                                              &error)) {
+        QLOG("[host-auto] relay address discovery failed: %s", error.c_str());
         return false;
     }
-    if (degradedRandom)
-        QLOG("[host-auto] discovery room used the last-resort RNG path");
-
-    TcpConn conn;
-    qnet::relay::RelayPairClient probe;
-    if (!probe.begin(conn, relayServer, discoveryRoom,
-                     qnet::relay::LaneDomain::Player,
-                     qnet::relay::RelayRole::Host, 5000, &error)) {
-        if (error.empty()) error = "relay control connection failed";
-        return false;
+    if (!qnet::relay::isPublicObservedCandidate(observed)) {
+        QLOG("[host-auto] relay-observed endpoint %s is not a public "
+             "candidate; using it as a rendezvous alias only",
+             observed.str().c_str());
     }
-
-    const uint64_t deadlineUs = nowUs() + 5ull * 1000ull * 1000ull;
-    while (nowUs() < deadlineUs) {
-        const qnet::relay::PairPoll poll = probe.poll(conn, 200, &error);
-        if (poll == qnet::relay::PairPoll::Closed
-            || poll == qnet::relay::PairPoll::Error
-            || poll == qnet::relay::PairPoll::Rejected) {
-            if (error.empty()) error = "relay rejected the discovery request";
-            break;
-        }
-        const qnet::relay::ObservedRegistration& seen =
-            probe.observedRegistration();
-        if (seen.valid) {
-            if (!seen.usableAsPublicCandidate) {
-                QLOG("[host-auto] relay-observed endpoint %s is not a public "
-                     "candidate; using it as a rendezvous alias only",
-                     seen.observedPublic.str().c_str());
-            }
-            observed = seen.observedPublic;
-            conn.close();
-            return true;
-        }
-    }
-    if (error.empty()) {
-        error = probe.observedRegistration().relaySupportsObserved
-            ? "the relay did not report an observed address in time"
-            : "this relay predates the observed-address extension; update it "
-              "or set a public IPv4 manually";
-    }
-    conn.close();
-    return false;
+    return true;
 }
 
 std::string fileExists(const std::string& p) {
@@ -2431,6 +2482,20 @@ const char* relayStatusText(qnet::relay::WelcomeStatus status) {
     return "unknown relay status";
 }
 
+std::string relayRoomFailureText(const std::string& error,
+                                 const bool hosting) {
+    if (error.find("room not found") != std::string::npos)
+        return "No host is waiting in this relay room. Check the room code "
+               "with the host, and make sure they started hosting first.";
+    if (error.find("room full") != std::string::npos)
+        return hosting
+            ? "This relay room is already taken. If you just closed a game in "
+              "it, wait a minute; otherwise use another room code."
+            : "This relay room is already in use. The host may be in a game "
+              "or connecting to another player; ask them for a new room code.";
+    return error;
+}
+
 const char* routeText(uint8_t routeKind) {
     return routeKind == ROUTE_DIRECT ? "punched-direct"
          : routeKind == ROUTE_RELAY  ? "relay"
@@ -2561,7 +2626,12 @@ Endpoint toSocketEndpoint(const qnetplay::Endpoint& endpoint) {
     return out;
 }
 
+constexpr uint8_t kCommittedRouteId = 0;
+constexpr uint8_t kKeepWarmRouteId = 253;
+
 struct RouteProbeService {
+    static constexpr int64_t kKeepWarmEveryUs = 2000000;
+
     struct Target {
         bool active = false;
         bool probing = true;
@@ -2581,6 +2651,7 @@ struct RouteProbeService {
     uint64_t invalidProbeDrops = 0;
     int64_t ackTokens = 16;
     int64_t ackRefillUs = 0;
+    int64_t lastKeepWarmUs = 0;
 
     void configure(uint64_t session,
                    const qnetplay::wire::SessionCookie& sessionCookie,
@@ -2693,6 +2764,7 @@ struct RouteProbeService {
             ++invalidProbeDrops;
             return true;
         }
+        if (ack.routeId == kKeepWarmRouteId) return true;
         Target* target = findTarget(ack.routeId);
         if (target == nullptr || !(target->dest == source)) {
             ++invalidProbeDrops;
@@ -2728,6 +2800,35 @@ struct RouteProbeService {
                 t.lastProbeUs = now;
             }
         }
+    }
+
+    // a router forgets an idle port within a minute and hands out another one: the game would then start deaf
+    void keepWarm(UdpSock& udp) {
+        namespace wire = qnetplay::wire;
+        const int64_t now = static_cast<int64_t>(nowUs());
+        const Target* t = findTarget(kCommittedRouteId);
+        if (t == nullptr || now - lastKeepWarmUs < kKeepWarmEveryUs
+            || now - t->lastProbeUs < kKeepWarmEveryUs) {
+            return;
+        }
+        wire::RouteProbePayload probe{};
+        probe.sequence = 1;
+        probe.stampMicros = static_cast<uint64_t>(now);
+        probe.routeId = kKeepWarmRouteId;
+        probe.role = localRole;
+        std::vector<uint8_t> payload, packet;
+        if (wire::encodePayload(probe, payload)
+            && wire::encodeDatagram(wire::MessageType::RouteProbe,
+                                    sessionId, cookie, outboundSequence++,
+                                    payload, packet)) {
+            udp.sendTo(t->dest, packet.data(), packet.size());
+            lastKeepWarmUs = now;
+        }
+    }
+
+    void followCommitted(const Endpoint& dest) {
+        if (Target* t = findTarget(kCommittedRouteId))
+            addTarget(kCommittedRouteId, t->label, dest);
     }
 
     bool windowComplete(uint8_t routeId, uint64_t minUnique = 32) {
@@ -2778,8 +2879,6 @@ struct RouteProbeService {
     }
 };
 
-constexpr uint8_t kCommittedRouteId = 0;
-
 bool svcPumpUdp(UdpSock& udp, RouteProbeService& svc, std::string& error) {
     uint8_t packet[qnetplay::wire::kMaxDatagramSize];
     for (int i = 0; i < 64; ++i) {
@@ -2792,12 +2891,35 @@ bool svcPumpUdp(UdpSock& udp, RouteProbeService& svc, std::string& error) {
         if (n == 0) break;
         svc.consume(udp, packet, static_cast<size_t>(n), source);
     }
+    svc.keepWarm(udp);
     return true;
+}
+
+bool mappedMatchCandidate(const HostPortMaps& maps,
+                          qnet::CandidateEndpoint& out) {
+    const qnet::portmap::MappingStatus status = maps.match.status();
+    if (status.state != qnet::portmap::MappingState::Mapped
+        || status.externalPort == 0 || status.cgnatSuspected) {
+        return false;
+    }
+    uint32_t publicBE = status.externalIpv4BE;
+    if (publicBE == 0) {
+        Endpoint observed{};
+        if (!Endpoint::parse(qclient::public_ip::value(), status.externalPort,
+                             observed)) {
+            return false;
+        }
+        publicBE = observed.sa.sin_addr.s_addr;
+    }
+    out.kind = qnet::CandidateKind::PublicObserved;
+    out.ipv4BE = publicBE;
+    out.portBE = htons(status.externalPort);
+    return qnet::validateCandidateSet(&out, 1) == qnet::CandidateSetError::None;
 }
 
 qnet::RouteCandidates buildCandidateAdvertisement(
     uint32_t sessionId, uint16_t advertisedUdpPort,
-    uint32_t reflectedPeerIpv4BE) {
+    uint32_t reflectedPeerIpv4BE, const HostPortMaps* maps = nullptr) {
     qnet::RouteCandidates msg{};
     msg.sessionId = sessionId;
     msg.observedPublicIpv4BE = reflectedPeerIpv4BE;
@@ -2813,6 +2935,15 @@ qnet::RouteCandidates buildCandidateAdvertisement(
         entry.routeId = static_cast<uint8_t>(msg.count + 1);
         entry.ipv4BE = privates[i].ipv4BE;
         entry.portBE = privates[i].portBE;
+        ++msg.count;
+    }
+    qnet::CandidateEndpoint mapped{};
+    if (maps != nullptr && mappedMatchCandidate(*maps, mapped)) {
+        qnet::RouteCandidateWire& entry = msg.entries[msg.count];
+        entry.kind = static_cast<uint8_t>(mapped.kind);
+        entry.routeId = static_cast<uint8_t>(msg.count + 1);
+        entry.ipv4BE = mapped.ipv4BE;
+        entry.portBE = mapped.portBE;
         ++msg.count;
     }
     return msg;
@@ -2869,6 +3000,7 @@ bool acceptCandidateAdvertisement(const qnet::RouteCandidates& msg,
 }
 
 struct RaceOutcome {
+    bool answered = false;
     Endpoint winner{};
     uint8_t label = 0;
     uint8_t routeId = 0;
@@ -2940,6 +3072,26 @@ bool raceDirectCandidates(UdpSock& udp, RouteProbeService& svc,
         }
         udp.waitReadable(1);
     }
+    uint64_t mostReplies = 0;
+    for (size_t i = 0; i < count; ++i) {
+        const RouteProbeService::Target* t = svc.findTarget(routeIds[i]);
+        if (t == nullptr
+            || t->estimator.counts().uniqueReplies <= mostReplies) {
+            continue;
+        }
+        mostReplies = t->estimator.counts().uniqueReplies;
+        outcome.answered = true;
+        outcome.winner = t->dest;
+        outcome.label = t->label;
+        outcome.routeId = routeIds[i];
+    }
+    if (outcome.answered) {
+        QLOG("[route-race] only %llu replies within the window; using "
+             "routeId=%u label=%s",
+             static_cast<unsigned long long>(mostReplies), outcome.routeId,
+             routeLabelText(outcome.label));
+        return true;
+    }
     QLOG("[route-race] no direct candidate validated within %llu ms "
          "(%zu candidates) - continuing with the fallback path",
          1500ull, count);
@@ -2957,6 +3109,7 @@ struct AutopunchOutcome {
 bool autopunchFallbackPass(UdpSock& udp, RouteProbeService& svc,
                            uint16_t localPort,
                            uint32_t peerIpv4BE, uint16_t peerPortBE,
+                           qnet::autopunch::AutopunchSession& session,
                            AutopunchOutcome& outcome, std::string& error) {
     Endpoint relay{};
     std::string relayError;
@@ -2965,7 +3118,6 @@ bool autopunchFallbackPass(UdpSock& udp, RouteProbeService& svc,
         return false;
     }
 
-    qnet::autopunch::AutopunchSession session;
     session.configure(localPort, relay);
     if (!session.configured()) {
         error = "autopunch: local port is not bound";
@@ -3488,6 +3640,15 @@ RecommendationScreenResult recommendationScreen(
     }
 }
 
+void sendRendezvous(UdpSock& udp, const Endpoint& destination,
+                    const std::vector<uint8_t>& bytes) {
+    if (udp.sendTo(destination, bytes.data(), bytes.size())) return;
+    static uint64_t failures = 0;
+    if (++failures <= 8 || (failures % 100) == 0)
+        QLOG("[udp-rendezvous] send to %s failed error=%d",
+             destination.str().c_str(), udp.lastError());
+}
+
 bool driveUdpCore(UdpSock& udp, qnetplay::NetplayCore& core,
                   uint64_t nowMs, std::string& error,
                   RouteProbeService* probes,
@@ -3502,10 +3663,14 @@ bool driveUdpCore(UdpSock& udp, qnetplay::NetplayCore& core,
             &udp, nowMs);
     }
     for (const auto& packet : core.pollOutbound(nowMs)) {
-        Endpoint destination = toSocketEndpoint(packet.destination);
-        if (!udp.sendTo(destination, packet.bytes.data(), packet.bytes.size())) {
-            error = "UDP rendezvous send failed";
-            return false;
+        const Endpoint destination = toSocketEndpoint(packet.destination);
+        // a send can fail for a moment (route change, full buffer): the rendezvous deadline decides, not one packet
+        sendRendezvous(udp, destination, packet.bytes);
+        if (punch != nullptr
+            && packet.type == qnetplay::wire::MessageType::Hello
+            && punch->havePeerMapping()
+            && !(punch->peerMapping() == destination)) {
+            sendRendezvous(udp, punch->peerMapping(), packet.bytes);
         }
     }
 
@@ -3522,6 +3687,12 @@ bool driveUdpCore(UdpSock& udp, qnetplay::NetplayCore& core,
             && punch->handleInbound(packet, static_cast<size_t>(n), source,
                                     nowMs)) {
             continue;
+        }
+        if (core.followPeerPort(toCoreEndpoint(source), packet,
+                                static_cast<size_t>(n), nowMs)) {
+            QLOG("[udp-rendezvous] peer now answers from %s",
+                 source.str().c_str());
+            if (probes != nullptr) probes->followCommitted(source);
         }
         if (probes != nullptr
             && probes->consume(udp, packet, static_cast<size_t>(n), source)) {
@@ -3545,7 +3716,8 @@ bool clientUdpRendezvous(UdpSock& udp, const Endpoint& host,
                          qnetplay::Endpoint& lockedPeer,
                          std::string& error,
                          RouteProbeService* svc = nullptr,
-                         uint8_t committedLabel = 0) {
+                         uint8_t committedLabel = 0,
+                         qnet::autopunch::AutopunchSession* punch = nullptr) {
     qnetplay::CoreConfig config{};
     config.localRole = qnetplay::wire::PeerRole::Client;
     config.localPlayer = negotiated.hostPlayer == 1 ? 1 : 0;
@@ -3561,7 +3733,7 @@ bool clientUdpRendezvous(UdpSock& udp, const Endpoint& host,
     const uint64_t deadline = nowUs() / 1000 + 10000;
     while (nowUs() / 1000 < deadline) {
         const uint64_t nowMs = nowUs() / 1000;
-        if (!driveUdpCore(udp, core, nowMs, error, svc)) return false;
+        if (!driveUdpCore(udp, core, nowMs, error, svc, punch)) return false;
         if (core.isEstablished()) {
             lockedPeer = core.peerEndpoint();
             if (svc != nullptr) {
@@ -3579,6 +3751,9 @@ bool clientUdpRendezvous(UdpSock& udp, const Endpoint& host,
     error = "UDP rendezvous timed out waiting for the host";
     return false;
 }
+
+// the joiner proposes right after its own sampling, before any menu: a longer wait only blocks the host behind a dead joiner
+constexpr uint64_t kProposalWaitMs = 15000;
 
 bool hostUdpRendezvous(ControlLink& ctrl, PumpCtx& pump, UdpSock& udp,
                        const Endpoint& tcpPeer,
@@ -3598,6 +3773,9 @@ bool hostUdpRendezvous(ControlLink& ctrl, PumpCtx& pump, UdpSock& udp,
     };
     config.expectedPeer = { tcpPeer.sa.sin_addr.s_addr, 0 };
     config.learnPeerPort = true;
+    // the joiner may race, punch and race again (7 s) before its own 10 s of hellos
+    constexpr uint32_t kHostRendezvousMs = 20000;
+    config.handshakeTimeoutMs = kHostRendezvousMs + 1000;
     qnetplay::NetplayCore core(config);
 
     qnet::autopunch::AutopunchSession hostPunch;
@@ -3606,6 +3784,7 @@ bool hostUdpRendezvous(ControlLink& ctrl, PumpCtx& pump, UdpSock& udp,
         std::string punchRelayError;
         if (autopunchRelayEndpoint(punchRelay, punchRelayError)) {
             hostPunch.configure(udp.boundPort(), punchRelay);
+            hostPunch.setAlias(qnet::autopunch::randomAlias());
             QLOG("[autopunch] host registering localPort=%u relay=%s",
                  static_cast<unsigned>(udp.boundPort()),
                  punchRelay.str().c_str());
@@ -3619,7 +3798,7 @@ bool hostUdpRendezvous(ControlLink& ctrl, PumpCtx& pump, UdpSock& udp,
     std::string remoteError;
     bool samplingStarted = false;
     bool punchLogged = false;
-    uint64_t deadline = nowUs() / 1000 + 10000;
+    uint64_t deadline = nowUs() / 1000 + kHostRendezvousMs;
     while (nowUs() / 1000 < deadline) {
         const uint64_t nowMs = nowUs() / 1000;
         if (!driveUdpCore(udp, core, nowMs, error, svc, &hostPunch))
@@ -3638,7 +3817,7 @@ bool hostUdpRendezvous(ControlLink& ctrl, PumpCtx& pump, UdpSock& udp,
                                       toSocketEndpoint(peer), "host", error)) {
                 return false;
             }
-            deadline = nowUs() / 1000 + 180000;
+            deadline = nowUs() / 1000 + kProposalWaitMs;
             continue;
         }
         if (svc != nullptr && samplingStarted) svc->pumpProbes(udp);
@@ -3719,18 +3898,12 @@ qnetplay::CoreConfig relayRouteCoreConfig(
     return config;
 }
 
-bool sendRouteCore(UdpSock& udp, qnetplay::NetplayCore& core,
-                   uint64_t nowMs, const char* route,
-                   std::string& error) {
+void sendRouteCore(UdpSock& udp, qnetplay::NetplayCore& core,
+                   uint64_t nowMs) {
     for (const auto& packet : core.pollOutbound(nowMs)) {
-        const Endpoint destination = toSocketEndpoint(packet.destination);
-        if (!udp.sendTo(destination, packet.bytes.data(),
-                        packet.bytes.size())) {
-            error = std::string(route) + " UDP rendezvous send failed";
-            return false;
-        }
+        sendRendezvous(udp, toSocketEndpoint(packet.destination),
+                       packet.bytes);
     }
-    return true;
 }
 
 bool receiveRelayRoutesEx(UdpSock& udp,
@@ -3941,14 +4114,9 @@ bool clientRelayUdpRendezvous(UdpSock& udp,
     while (!selector.expired(nowUs() / 1000)) {
         const uint64_t nowMs = nowUs() / 1000;
         if (!traversal.service(udp, nowMs, &error)) return false;
-        if (selector.shouldProbeDirect()
-            && !sendRouteCore(udp, direct, nowMs, "Direct", error)) {
-            return false;
-        }
-        if (selector.shouldProbeRelay(nowMs)
-            && !sendRouteCore(udp, relayed, nowMs, "Relay", error)) {
-            return false;
-        }
+        if (selector.shouldProbeDirect()) sendRouteCore(udp, direct, nowMs);
+        if (selector.shouldProbeRelay(nowMs))
+            sendRouteCore(udp, relayed, nowMs);
         if (!receiveRelayRoutesEx(udp, traversal, &direct, directTarget,
                                   &relayed, nowMs, error, svc)) {
             return false;
@@ -4093,17 +4261,11 @@ bool hostRelayUdpRendezvous(ControlLink& ctrl, PumpCtx& pump, UdpSock& udp,
     bool deadlineExtended = false;
     while (nowUs() / 1000 < deadline) {
         const uint64_t nowMs = nowUs() / 1000;
-        if (!traversal.service(udp, nowMs, &error)
-            || !sendRouteCore(udp, direct, nowMs, "Direct", error)
-            || !sendRouteCore(udp, relayed, nowMs, "Relay", error)) {
-            return false;
-        }
-        for (CandidateAcceptor& acceptor : acceptors) {
-            if (!sendRouteCore(udp, *acceptor.core, nowMs,
-                               "DirectCandidate", error)) {
-                return false;
-            }
-        }
+        if (!traversal.service(udp, nowMs, &error)) return false;
+        sendRouteCore(udp, direct, nowMs);
+        sendRouteCore(udp, relayed, nowMs);
+        for (CandidateAcceptor& acceptor : acceptors)
+            sendRouteCore(udp, *acceptor.core, nowMs);
         {
             uint8_t packet[qnetplay::wire::kMaxDatagramSize];
             for (int i = 0; i < 64; ++i) {
@@ -4172,7 +4334,7 @@ bool hostRelayUdpRendezvous(ControlLink& ctrl, PumpCtx& pump, UdpSock& udp,
         }
         if (svc != nullptr && samplingStarted) svc->pumpProbes(udp);
         if (samplingStarted && !deadlineExtended) {
-            deadline = nowUs() / 1000 + 180000;
+            deadline = nowUs() / 1000 + kProposalWaitMs;
             deadlineExtended = true;
         }
 
@@ -5124,13 +5286,13 @@ bool validateTopologyProofV2(
     return verifyTopologyProofV2Tag(proof, grant);
 }
 
-void serveIntentDuringMatch(HostControlEndpoint& control,
-                            const SpectateInfo& live,
-                            qui::Console* con) {
+uint64_t serveVisitor(HostControlEndpoint& control, const SpectateInfo& live,
+                      const bool hostCanBeAsked) {
     constexpr int kSpectateInfoCloseGraceMs = 1500;
+    uint64_t viewerToAskAbout = 0;
     control.service(0);
     qnet::UdpControlLink* visitor = control.acceptOne();
-    if (visitor == nullptr) return;
+    if (visitor == nullptr) return 0;
     struct Release {
         HostControlEndpoint& control;
         qnet::UdpControlLink* link;
@@ -5148,7 +5310,7 @@ void serveIntentDuringMatch(HostControlEndpoint& control,
         QLOG("[host-control-visitor] stage=version-send result=failed "
              "peer=%s socketError=%d",
              visitorLink.peer().str().c_str(), visitorLink.lastError());
-        return;
+        return 0;
     }
     const Pump versionPump =
         pumpRecv(visitorLink, ctx, MSG_VERSION_CONFIG, 2000, rx, &remoteErr);
@@ -5158,7 +5320,7 @@ void serveIntentDuringMatch(HostControlEndpoint& control,
              visitorLink.peer().str().c_str(),
              static_cast<int>(versionPump), visitorLink.lastError(),
              remoteErr.c_str());
-        return;
+        return 0;
     }
     VersionConfig theirVer{};
     const bool versionDecoded = bodyAs(rx, theirVer);
@@ -5174,7 +5336,7 @@ void serveIntentDuringMatch(HostControlEndpoint& control,
              versionDecoded ? "mismatch" : "malformed",
              visitorLink.peer().str().c_str(), theirVer.protocolVersion,
              kProtocolVersion, rx.body.size());
-        return;
+        return 0;
     }
     const Pump intentPump =
         pumpRecv(visitorLink, ctx, MSG_CLIENT_INTENT, 2000, rx, &remoteErr);
@@ -5184,14 +5346,14 @@ void serveIntentDuringMatch(HostControlEndpoint& control,
              visitorLink.peer().str().c_str(),
              static_cast<int>(intentPump), visitorLink.lastError(),
              remoteErr.c_str());
-        return;
+        return 0;
     }
     ClientIntent intent{};
     if (!bodyAs(rx, intent) || !validClientIntentRecord(intent)) {
         QLOG("[host-control-visitor] stage=intent result=malformed peer=%s "
              "bodyBytes=%zu",
              visitorLink.peer().str().c_str(), rx.body.size());
-        return;
+        return 0;
     }
     QLOG("[host-control-visitor] stage=intent result=ok peer=%s intent=%u "
          "requestedSession=%u viewer=%s route=%u",
@@ -5222,7 +5384,7 @@ void serveIntentDuringMatch(HostControlEndpoint& control,
              visitorLink.peer().str().c_str(),
              static_cast<unsigned>(publicAnswer.presence.state),
              visitorLink.lastError());
-        return;
+        return 0;
     }
 
     if (intent.intent == INTENT_SPECTATE_RELEASE) {
@@ -5237,7 +5399,7 @@ void serveIntentDuringMatch(HostControlEndpoint& control,
             QLOG("[spectator-admission] release refused viewer=%s "
                  "reason=credential-mismatch",
                  qclient::spectator::redactedTag(intent.viewerId).c_str());
-            return;
+            return 0;
         }
         const bool existed =
             qclient::spectator::sidecarReleaseViewerReservation(
@@ -5251,12 +5413,12 @@ void serveIntentDuringMatch(HostControlEndpoint& control,
              "present=%d",
              qclient::spectator::redactedTag(intent.viewerId).c_str(),
              existed ? 1 : 0);
-        return;
+        return 0;
     }
 
     if (intent.intent == INTENT_CLIENT_ROOT) {
         handleClientRootClaimVisitor(visitorLink, ctx, intent);
-        return;
+        return 0;
     }
 
     const bool legacyTopologyRequest = intent.intent == INTENT_SPECTATE
@@ -5285,7 +5447,7 @@ void serveIntentDuringMatch(HostControlEndpoint& control,
                                         &linkChallenge,
                                         sizeof(linkChallenge))) {
                 std::memset(&linkChallenge, 0, sizeof(linkChallenge));
-                return;
+                return 0;
             }
         }
         if (pumpRecvEither(visitorLink, ctx,
@@ -5293,7 +5455,7 @@ void serveIntentDuringMatch(HostControlEndpoint& control,
                            MSG_SPECTATE_TOPOLOGY_PROOF_V2, 2000, rx,
                            &remoteErr) != Pump::Got) {
             std::memset(&linkChallenge, 0, sizeof(linkChallenge));
-            return;
+            return 0;
         }
         const bool exactLiveCapability =
             answer.state == SPECTATE_LIVE
@@ -5304,7 +5466,7 @@ void serveIntentDuringMatch(HostControlEndpoint& control,
             && (answer.keyLow != 0 || answer.keyHigh != 0);
         if (rx.type == MSG_SPECTATE_TOPOLOGY_PROOF) {
             std::memset(&linkChallenge, 0, sizeof(linkChallenge));
-            if (!legacyTopologyRequest) return;
+            if (!legacyTopologyRequest) return 0;
             SpectateTopologyInfo topologyInfo{};
             SpectateTopologyProof proof{};
             const bool proofReceived = bodyAs(rx, proof) && proof.reserved == 0u
@@ -5335,13 +5497,13 @@ void serveIntentDuringMatch(HostControlEndpoint& control,
             QLOG("[spectator-topology] private enrollment %s viewer=%s",
                  granted ? "granted" : "refused",
                  qclient::spectator::redactedTag(intent.viewerId).c_str());
-            return;
+            return 0;
         }
 
         SpectateTopologyProofV2 proof{};
         if (!releasedTopologyV2Request || !bodyAs(rx, proof)) {
             std::memset(&linkChallenge, 0, sizeof(linkChallenge));
-            return;
+            return 0;
         }
         qnetplay::spectator::SpectatorGrant viewerGrant{};
         const bool proofValid = qclient::spectator::topology::controlv2::
@@ -5416,7 +5578,7 @@ void serveIntentDuringMatch(HostControlEndpoint& control,
             if (!proofValid) {
                 std::memset(&proof, 0, sizeof(proof));
                 std::memset(&viewerGrant, 0, sizeof(viewerGrant));
-                return;
+                return 0;
             }
             topologyInfo = {};
             topologyInfo.schemaVersion = kSpectateTopologyControlSchemaVersion;
@@ -5446,7 +5608,7 @@ void serveIntentDuringMatch(HostControlEndpoint& control,
         QLOG("[spectator-topology] released enrollment %s viewer=%s",
              granted ? "granted" : "refused",
              qclient::spectator::redactedTag(intent.viewerId).c_str());
-        return;
+        return 0;
     }
 
     if (intent.intent == INTENT_SPECTATE
@@ -5487,39 +5649,33 @@ void serveIntentDuringMatch(HostControlEndpoint& control,
             if (!qclient::spectator::sidecarIssueGrant(
                     request, grant, deny)) {
                 answer.admissionState =
-                    deny == qclient::spectator::AdmissionDenyReason::CapacityFull
+                    qclient::spectator::sidecarApprovalState(request.viewerId)
+                            == qclient::spectator::ViewerApproval::Declined
+                        ? SPECTATE_ADMISSION_REFUSED
+                    : deny == qclient::spectator::AdmissionDenyReason::CapacityFull
                     || deny == qclient::spectator::AdmissionDenyReason::PerIpQuota
                         ? SPECTATE_ADMISSION_CAPACITY
                         : SPECTATE_ADMISSION_UNAVAILABLE;
                 answer.grant = {};
             } else {
-                qclient::spectator::sidecarNoteAdmittedViewer(
-                    visitorLink.peer().sa.sin_addr.s_addr,
-                    ntohs(visitorLink.peer().sa.sin_port),
-                    intent.spectatorDataPort);
-                bool approved = true;
-                if (policy
-                    == qclient::spectator::AdmissionPolicy::AskHost) {
-                    approved = false;
-                    if (con != nullptr) {
-                        const int choice = con->menu(
-                            "Spectator request",
-                            { "Allow this viewer once" },
-                            "Decline");
-                        approved = choice == 0;
-                    }
-                    if (approved)
-                        approved =
-                            qclient::spectator::sidecarApproveViewer(
-                                grant.viewerId);
-                    else
-                        (void)qclient::spectator::sidecarDeclineViewer(
-                            grant.viewerId);
-                }
+                const bool approved =
+                    qclient::spectator::sidecarApprovalState(grant.viewerId)
+                    == qclient::spectator::ViewerApproval::Approved;
                 if (approved) {
+                    qclient::spectator::sidecarNoteAdmittedViewer(
+                        visitorLink.peer().sa.sin_addr.s_addr,
+                        ntohs(visitorLink.peer().sa.sin_port),
+                        intent.spectatorDataPort);
                     answer.admissionState = SPECTATE_ADMISSION_GRANTED;
                     answer.grant = grantToWire(grant);
+                } else if (hostCanBeAsked) {
+                    // the viewer waits 5 s for this answer: ask the host after sending it
+                    answer.admissionState = SPECTATE_ADMISSION_PENDING;
+                    answer.grant = {};
+                    viewerToAskAbout = grant.viewerId;
                 } else {
+                    (void)qclient::spectator::sidecarDeclineViewer(
+                        grant.viewerId);
                     answer.admissionState = SPECTATE_ADMISSION_REFUSED;
                     answer.grant = {};
                 }
@@ -5542,6 +5698,53 @@ void serveIntentDuringMatch(HostControlEndpoint& control,
          static_cast<unsigned>(answer.state),
          static_cast<unsigned>(answer.admissionState),
          visitorLink.lastError());
+    return viewerToAskAbout;
+}
+
+void askHostAboutViewer(HostControlEndpoint& control, const SpectateInfo& live,
+                        qui::Console& con, const uint64_t viewerId,
+                        const HANDLE gameProcess) {
+    using qclient::spectator::ViewerApproval;
+    int selected = 0;
+    const char* outcome = "The spectator stopped waiting.";
+    for (;;) {
+        const int choice = con.menuTimed("Spectator request",
+                                         { "Allow this viewer once" },
+                                         "Decline", selected, 40);
+        if (choice == 0) {
+            outcome = qclient::spectator::sidecarApproveViewer(viewerId)
+                ? "The spectator is joining." : "The spectator stopped waiting.";
+            break;
+        }
+        if (choice == qui::kBack) {
+            (void)qclient::spectator::sidecarDeclineViewer(viewerId);
+            outcome = "Spectator declined.";
+            break;
+        }
+        // this viewer asks again every 2 s, others may arrive: an unserved prompt loses them all
+        (void)serveVisitor(control, live, true);
+        if (qclient::spectator::sidecarApprovalState(viewerId)
+            != ViewerApproval::Pending) {
+            break;
+        }
+        if (gameProcess != nullptr
+            && WaitForSingleObject(gameProcess, 0) == WAIT_OBJECT_0) {
+            break;
+        }
+    }
+    QLOG("[spectator-admission] host prompt viewer=%s outcome='%s'",
+         qclient::spectator::redactedTag(viewerId).c_str(), outcome);
+    con.clear();
+    con.resetStatusLine();
+    con.status(outcome);
+}
+
+void serveIntentDuringMatch(HostControlEndpoint& control,
+                            const SpectateInfo& live, qui::Console* con,
+                            const HANDLE gameProcess = nullptr) {
+    const uint64_t viewerId = serveVisitor(control, live, con != nullptr);
+    if (viewerId != 0 && con != nullptr)
+        askHostAboutViewer(control, live, *con, viewerId, gameProcess);
 }
 
 class RetainedHostControlOwner {
@@ -6003,7 +6206,8 @@ int waitForLaunchedGame(qclient::LaunchResult& result, qui::Console* con,
         }
         if (liveListener != nullptr && liveInfo != nullptr) {
             if (spectatorServing) {
-                serveIntentDuringMatch(*liveListener, *liveInfo, con);
+                serveIntentDuringMatch(*liveListener, *liveInfo, con,
+                                       result.process);
             } else {
                 SpectateInfo unavailable = *liveInfo;
                 unavailable.state = SPECTATE_NO_MATCH;
@@ -6815,6 +7019,19 @@ void startHostControlPortMapping(qnet::portmap::PortMapper& mapper,
          static_cast<unsigned>(port));
 }
 
+void startMatchPortMapping(qnet::portmap::PortMapper& mapper, uint16_t port) {
+    if (port == 0
+        || GetEnvironmentVariableA("QOH99_NP_TEST_SPECTATOR_SOURCE_PORT",
+                                   nullptr, 0) != 0
+        || GetEnvironmentVariableA("QOH99_NP_TEST_DISABLE_PORT_MAP",
+                                   nullptr, 0) != 0) {
+        return;
+    }
+    mapper.requestUdp(port, "QOH99 match", true);
+    QLOG("[port-map] asking the router to open UDP %u for the match",
+         static_cast<unsigned>(port));
+}
+
 void reportHostControlPortMapping(const qnet::portmap::PortMapper& mapper,
                                   bool& reported, qui::Console* con) {
     if (reported) return;
@@ -7561,6 +7778,8 @@ bool launchOnlineSynchronized(
             return false;
     }
 
+    // resuming blocks this thread: a lost START would leave the peer waiting until it gives up
+    (void)ctrl.flush(1000);
     qclient::LaunchResult launched =
         qclient::resumePrepared(std::move(prepared));
     if (!launched.ok) {
@@ -7876,6 +8095,7 @@ HostAttempt hostNegotiate(Settings& s, qui::Console* con, ControlLink& ctrl,
     auto loopBack = [&](const std::string& why) {
         if (con) con->clear();
         info(con, why + " - waiting for a new opponent...");
+        if (sendControlError(ctrl, why)) ctrl.closeGraceful(300);
         ctrl.close();
         return HostAttempt::LoopBack;
     };
@@ -8117,7 +8337,8 @@ HostAttempt hostNegotiate(Settings& s, qui::Console* con, ControlLink& ctrl,
     bool shareAddressValid = false;
     if (effective.available) {
         std::string spectateIp = qclient::public_ip::value();
-        uint16_t spectateControlPort = s.port;
+        uint16_t spectateControlPort = sharedControlPort(
+            liveListener ? liveListener->portMaps.get() : nullptr, s.port);
         std::string advertisedIp;
         uint16_t advertisedPort = 0;
         if (!advertisedPlayerAddress.empty()
@@ -8237,7 +8458,8 @@ HostAttempt hostNegotiate(Settings& s, qui::Console* con, ControlLink& ctrl,
         ConfigProvenanceStage::Unknown, ConfigProvenanceStage::Unknown);
 
     qnet::RouteCandidates myCandidates = buildCandidateAdvertisement(
-        np.sessionId, udp.boundPort(), clientEp.sa.sin_addr.s_addr);
+        np.sessionId, udp.boundPort(), clientEp.sa.sin_addr.s_addr,
+        liveListener ? liveListener->portMaps.get() : nullptr);
     if (!ctrl.sendMsg(MSG_ROUTE_CANDIDATES, &myCandidates,
                       sizeof(myCandidates)))
         return loopBack("send failed (route candidates), err="
@@ -8378,11 +8600,18 @@ HostAttempt hostNegotiate(Settings& s, qui::Console* con, ControlLink& ctrl,
     }
     uint64_t settingsHeartbeatUs = 0;
     if (!gotConfirmation) {
-        showSettingsWait(con, "Waiting for opponent to confirm settings...");
+        showSettingsWait(con, "Waiting for opponent to confirm settings... "
+                              "(Esc leaves)");
     }
+    // a console player is only dropped for silence: someone reading the settings still sends heartbeats
     const uint64_t confirmationDeadlineMs = nowUs() / 1000 + 180000;
     while (!gotConfirmation
-           && nowUs() / 1000 < confirmationDeadlineMs) {
+           && (con != nullptr || nowUs() / 1000 < confirmationDeadlineMs)) {
+        if (con && con->pollKey(0) == VK_ESCAPE) {
+            sendControlError(ctrl, "The host left during match settings.");
+            ctrl.closeGraceful();
+            return loopBack("You left match settings");
+        }
         if (!svcPumpUdp(udp, probeService, udpError))
             return loopBack(udpError);
         switch (pumpRecv(ctrl, ctx, MSG_CONFIRM_CONFIG, 1, rx,
@@ -8475,6 +8704,8 @@ HostAttempt hostNegotiate(Settings& s, qui::Console* con, ControlLink& ctrl,
          routeLabelText(commit.routeLabel));
     if (!rendezvousOnly) {
         hostMintAndSendClientRootOffer(ctrl, commit.sessionId);
+        // preparing the game stops all resends, so a lost commit would strand the joiner
+        (void)ctrl.flush(1000);
     }
     logConfigurationProvenance(
         "host", ConfigProvenanceStage::SessionCommitted,
@@ -8673,7 +8904,8 @@ int runHost(Settings& s, qui::Console* con, int flagDelay = -1,
                     udp.lastError());
     UdpSock spectatorUdp;
     SpectatorServing serving = prepareSpectatorEndpoint(s, spectatorUdp, con);
-    qnet::portmap::PortMapper spectatorPortMap;
+    const auto portMaps = std::make_shared<HostPortMaps>();
+    qnet::portmap::PortMapper& spectatorPortMap = portMaps->spectator;
     startSpectatorPortMapping(spectatorPortMap, serving);
     bool spectatorPortMapReported = false;
 
@@ -8695,6 +8927,8 @@ int runHost(Settings& s, qui::Console* con, int flagDelay = -1,
                 spectatorUdp.close();
                 control.reset();
             } else {
+                startHostControlPortMapping(portMaps->control, s.port);
+                control->adoptPortMaps(portMaps);
                 std::string bridgeWarning;
                 if (!control->openSidecarControlIngress(
                         spectatorUdp, bridgeWarning)) {
@@ -8731,7 +8965,8 @@ int runHost(Settings& s, qui::Console* con, int flagDelay = -1,
         if (!establishRelayPair(ctrlConn, *relayOptions,
                                 qnet::relay::RelayRole::Host,
                                 relay, con, relayError, control.get())) {
-            return fail(con, "Relay room failed", relayError,
+            return fail(con, "Relay room failed",
+                        relayRoomFailureText(relayError, true),
                         ctrl.lastError());
         }
         info(con, "Relay control pair established; negotiating...");
@@ -8765,12 +9000,14 @@ int runHost(Settings& s, qui::Console* con, int flagDelay = -1,
               + ", spectators on dedicated UDP port " + spectatorText
               + " - waiting for a client... (Esc cancels)");
     if (!control->punchReady)
-        info(con, "Hole punching is unavailable this session ("
+        info(con, "Hole punching is unavailable right now ("
                   + control->punchStatus
-                  + "); players will need a reachable port.");
+                  + "); retrying. Until then players need a reachable port.");
 
-    qnet::portmap::PortMapper hostControlPortMap;
+    qnet::portmap::PortMapper& hostControlPortMap = portMaps->control;
     startHostControlPortMapping(hostControlPortMap, s.port);
+    startMatchPortMapping(portMaps->match, udp.boundPort());
+    control->adoptPortMaps(portMaps);
     bool hostControlPortMapReported = false;
 
     for (;;) {
@@ -8806,6 +9043,7 @@ int runHost(Settings& s, qui::Console* con, int flagDelay = -1,
             case HostAttempt::Quit:     return 0;
             case HostAttempt::LoopBack:
                 control->release(link);
+                control->backToLobby();
                 continue;
             case HostAttempt::Failed:   return 1;
         }
@@ -8832,18 +9070,22 @@ int runAutomaticHost(Settings& s, qui::Console* con, int flagDelay = -1,
                     udp.lastError());
     UdpSock spectatorUdp;
     SpectatorServing serving = prepareSpectatorEndpoint(s, spectatorUdp, con);
-    qnet::portmap::PortMapper spectatorPortMap;
+    const auto portMaps = std::make_shared<HostPortMaps>();
+    qnet::portmap::PortMapper& spectatorPortMap = portMaps->spectator;
     startSpectatorPortMapping(spectatorPortMap, serving);
     bool spectatorPortMapReported = false;
-    qnet::portmap::PortMapper hostControlPortMap;
+    qnet::portmap::PortMapper& hostControlPortMap = portMaps->control;
     bool hostControlPortMapReported = false;
 
     auto control = std::make_shared<HostControlEndpoint>();
     std::string controlError;
     const bool controlAvailable = control->open(s.port, controlError);
     const bool directListener = !forceRelay && controlAvailable;
-    if (directListener)
+    if (directListener) {
         startHostControlPortMapping(hostControlPortMap, s.port);
+        startMatchPortMapping(portMaps->match, udp.boundPort());
+    }
+    if (controlAvailable) control->adoptPortMaps(portMaps);
     if (!controlAvailable) {
         QLOG("[host-auto] control endpoint unavailable (%s); relay "
              "registration remains eligible",
@@ -8874,9 +9116,10 @@ int runAutomaticHost(Settings& s, qui::Console* con, int flagDelay = -1,
             info(con, "Diagnostic forced-relay mode; direct player hosting is "
                       "disabled, spectator admission remains available.");
         } else if (!control->punchReady) {
-            info(con, "Hole punching is unavailable this session ("
+            info(con, "Hole punching is unavailable right now ("
                       + control->punchStatus
-                      + "); players will need a reachable port.");
+                      + "); retrying. Until then players need a reachable "
+                        "port.");
         }
     }
     const std::string spectatorText = serving.available
@@ -8916,13 +9159,31 @@ int runAutomaticHost(Settings& s, qui::Console* con, int flagDelay = -1,
               + spectatorText + ".");
     info(con, "Detecting your public IPv4 address...");
 
+    uint16_t sharedPort = s.port;
     for (;;) {
+        const uint16_t mappedPort = sharedControlPort(portMaps.get(), s.port);
+        if (mappedPort != sharedPort) {
+            QLOG("[host-auto] the router gave external port %u for local %u",
+                 static_cast<unsigned>(mappedPort),
+                 static_cast<unsigned>(s.port));
+            sharedPort = mappedPort;
+            if (!advertisedText.empty()) {
+                info(con, "Your router uses a different outside port - share "
+                          "the new address below.");
+                advertisedText.clear();
+                lookupFailureReported = false;
+                observedDiscoveryTried = false;
+                if (pairBegun) relayCtrl.close();
+                pairBegun = false;
+                nextRelayAttemptUs = 0;
+            }
+        }
         if (advertisedText.empty() && !lookupFailureReported
             && !qclient::public_ip::pending()) {
             const std::string publicIp = qclient::public_ip::value();
             Endpoint advertised;
             if (publicIp != "n/a" && !publicIp.empty()
-                && Endpoint::parse(publicIp, s.port, advertised)) {
+                && Endpoint::parse(publicIp, sharedPort, advertised)) {
                 advertisedText = advertised.str();
                 info(con, "Share: " + advertisedText);
                 info(con, "Press C to copy ip:port; Esc cancels hosting.");
@@ -8954,11 +9215,11 @@ int runAutomaticHost(Settings& s, qui::Console* con, int flagDelay = -1,
                     Endpoint observedHost{};
                     std::string observeError;
                     if (discoverObservedHostEndpoint(
-                            s, relayServer, observedHost, observeError)) {
+                            relayServer, observedHost, observeError)) {
                         Endpoint advertised{};
                         advertised.sa.sin_addr.s_addr =
                             observedHost.sa.sin_addr.s_addr;
-                        advertised.sa.sin_port = htons(s.port);
+                        advertised.sa.sin_port = htons(sharedPort);
                         advertisedText = advertised.str();
                         info(con, "Share: " + advertisedText
                                   + "  (observed by the relay)");
@@ -9093,6 +9354,7 @@ int runAutomaticHost(Settings& s, qui::Console* con, int flagDelay = -1,
                 return 0;
             if (result == HostAttempt::Failed) return 1;
             control->listener.release(directLink);
+            control->backToLobby();
             nextRelayAttemptUs = 0;
             waitStartUs = nowUs();
             continue;
@@ -9117,7 +9379,7 @@ int runAutomaticHost(Settings& s, qui::Console* con, int flagDelay = -1,
             } else {
                 rows.push_back({ { "  Public address lookup failed - share "
                                    "your IP and port "
-                                   + std::to_string(s.port) + " manually.",
+                                   + std::to_string(sharedPort) + " manually.",
                                    qui::Tone::Warn } });
             }
             rows.push_back({});
@@ -9244,7 +9506,8 @@ int runJoin(Settings& s, qui::Console* con, bool hiddenDesktop = false,
                 && relayError.find("room not found") != std::string::npos
                 && nowUs() < retryDeadlineUs;
             if (!hostNotRegistered)
-                return fail(con, "Relay room failed", relayError,
+                return fail(con, "Relay room failed",
+                            relayRoomFailureText(relayError, false),
                             relayCtrl.lastError());
             if (!waitingReported) {
                 info(con, "Waiting for the host's automatic relay "
@@ -9305,6 +9568,17 @@ int runJoin(Settings& s, qui::Console* con, bool hiddenDesktop = false,
         info(con, "Connected. Negotiating...");
     }
     ControlLink& ctrl = *controlLink;
+    const auto fail =
+        [&ctrl](qui::Console* console, const std::string& title,
+                const std::string& detail, int wsaErr = 0,
+                const std::string& siteDetail = std::string(),
+                bool saveDiagnostics = true) -> int {
+            // the message box blocks: without a goodbye first the host spends its next turn on this dead link
+            if (sendControlError(ctrl, detail)) ctrl.closeGraceful(300);
+            ctrl.close();
+            return ::fail(console, title, detail, wsaErr, siteDetail,
+                          saveDiagnostics);
+        };
 
     qnetplay::compat::CompatibilityIdentity localCompatibility{};
     std::string localCompatibilityError;
@@ -9348,13 +9622,19 @@ int runJoin(Settings& s, qui::Console* con, bool hiddenDesktop = false,
             return true;
         };
 
-    switch (pumpRecv(ctrl, ctx, MSG_VERSION_CONFIG, 5000, rx, &remoteErr)) {
+    // the host may still wait 20 s for someone who vanished: giving up sooner fails just before it is free again
+    const int hostAnswerMs =
+        automaticFallback && automaticFallback->enabled ? 5000 : 25000;
+    switch (pumpRecv(ctrl, ctx, MSG_VERSION_CONFIG, hostAnswerMs, rx,
+                     &remoteErr)) {
         case Pump::Got: break;
         case Pump::Timeout:
             if (retryAutomaticRelay("version", "no version from host"))
                 return runJoin(s, con, hiddenDesktop, automaticFallback,
                                nullptr, rendezvousOnly);
-            return fail(con, "Couldn't connect", "No version from host within 5 s");
+            return fail(con, "Couldn't connect",
+                        "The host can be reached but did not answer. They may "
+                        "be busy with another player - try again in a moment.");
         case Pump::PeerClosed:
             if (retryAutomaticRelay("version", "host disconnected"))
                 return runJoin(s, con, hiddenDesktop, automaticFallback,
@@ -9388,6 +9668,13 @@ int runJoin(Settings& s, qui::Console* con, bool hiddenDesktop = false,
     // a busy host sends spectate info and closes at once: mid-match arrives as PeerClosed, not as a timeout
     const auto offerLiveSpectate = [&](bool& handled) -> int {
         handled = false;
+        if (ctx.haveSpectateInfo
+            && ctx.spectateInfo.state == SPECTATE_NO_MATCH) {
+            handled = true;
+            return fail(con, "Host is busy",
+                        "That player is already in a match or setting one up. "
+                        "Try again when they are done.");
+        }
         if (!ctx.haveSpectateInfo || ctx.spectateInfo.state != SPECTATE_LIVE)
             return 0;
         handled = true;
@@ -9413,13 +9700,16 @@ int runJoin(Settings& s, qui::Console* con, bool hiddenDesktop = false,
                     "That player is already in a match.");
     };
 
-    switch (pumpRecv(ctrl, ctx, MSG_INITIAL_CONFIG, 5000, rx, &remoteErr)) {
+    switch (pumpRecv(ctrl, ctx, MSG_INITIAL_CONFIG, hostAnswerMs, rx,
+                     &remoteErr)) {
         case Pump::Got: break;
         case Pump::Timeout: {
             bool handled = false;
             const int result = offerLiveSpectate(handled);
             if (handled) return result;
-            return fail(con, "Couldn't connect", "No initial config from host within 5 s");
+            return fail(con, "Couldn't connect",
+                        "The host stopped answering while the match was being "
+                        "set up.");
         }
         case Pump::PeerClosed: {
             bool handled = false;
@@ -9682,7 +9972,10 @@ int runJoin(Settings& s, qui::Console* con, bool hiddenDesktop = false,
         if (!ctrl.sendMsg(MSG_ROUTE_CANDIDATES, &mine, sizeof(mine)))
             return fail(con, "Couldn't connect",
                         "send failed (route candidates)", ctrl.lastError());
-        QLOG("[join] advertised %u direct candidate(s)", mine.count);
+        // nothing resends control messages during the route race: one lost packet here ended the session
+        const bool delivered = ctrl.flush(3000);
+        QLOG("[join] advertised %u direct candidate(s) delivered=%d",
+             mine.count, delivered ? 1 : 0);
     }
     RouteProbeService probeService;
     probeService.configure(np.sessionId,
@@ -9710,6 +10003,8 @@ int runJoin(Settings& s, qui::Console* con, bool hiddenDesktop = false,
             return fail(con, "Couldn't connect",
                         "Host UDP endpoint is not a valid IPv4 address");
         info(con, "Setting up the game connection...");
+        // punching must outlive the race: a slow path can open after the race gave up on it
+        qnet::autopunch::AutopunchSession joinPunch;
         if (hostCandidateCount > 0) {
             qnet::CandidateEndpoint raceSet[qnet::kMaxRouteCandidates + 1];
             uint8_t raceIds[qnet::kMaxRouteCandidates + 1];
@@ -9756,8 +10051,8 @@ int runJoin(Settings& s, qui::Console* con, bool hiddenDesktop = false,
                 std::string punchError;
                 if (autopunchFallbackPass(udp, probeService, udp.boundPort(),
                                           typedCandidate.ipv4BE,
-                                          typedCandidate.portBE, punched,
-                                          punchError)
+                                          typedCandidate.portBE, joinPunch,
+                                          punched, punchError)
                     && punched.discovered) {
                     qnet::CandidateEndpoint punchedSet[1] = { punched.candidate };
                     const uint8_t punchedIds[1] = { 254 };
@@ -9778,9 +10073,14 @@ int runJoin(Settings& s, qui::Console* con, bool hiddenDesktop = false,
         }
         rendezvousOk = clientUdpRendezvous(udp, peer, np, lockedPeer,
                                            udpError, &probeService,
-                                           committedLabel);
+                                           committedLabel, &joinPunch);
     }
+    ctx.lastHeardUs = nowUs();
     if (!rendezvousOk) {
+        // the host may have given up first, and its reason sits unread in the control link
+        TcpConn::Received goodbye;
+        if (pumpRecv(ctrl, ctx, MSG_ERROR_TEXT, 100, goodbye) == Pump::Got)
+            udpError = "The host stopped: " + errorTextOf(goodbye);
         ErrorText et{};
         std::snprintf(et.text, sizeof(et.text), "%.119s", udpError.c_str());
         ctrl.sendMsg(MSG_ERROR_TEXT, &et, sizeof(et));
@@ -9910,12 +10210,20 @@ int runJoin(Settings& s, qui::Console* con, bool hiddenDesktop = false,
         return fail(con, "Couldn't connect", "send failed (confirm)", ctrl.lastError());
     RouteCommit commit{};
     {
-        showSettingsWait(con,
-                         "Waiting for opponent to confirm settings...");
+        showSettingsWait(con, "Waiting for opponent to confirm settings... "
+                              "(Esc leaves)");
         bool gotCommit = false;
         uint64_t settingsHeartbeatUs = 0;
         const uint64_t commitDeadlineMs = nowUs() / 1000 + 180000;
-        while (!gotCommit && nowUs() / 1000 < commitDeadlineMs) {
+        while (!gotCommit
+               && (con != nullptr || nowUs() / 1000 < commitDeadlineMs)) {
+            if (con && con->pollKey(0) == VK_ESCAPE) {
+                sendControlError(
+                    ctrl, "The joining player left during match settings.");
+                ctrl.closeGraceful();
+                return fail(con, "Match setup cancelled",
+                            "You left during match settings.", 0, {}, false);
+            }
             if (!svcPumpUdp(udp, probeService, udpError))
                 return fail(con, "Couldn't connect", udpError);
             // 1 ms control slice: the host is still measuring and a longer wait quantizes its probe answers
@@ -10161,10 +10469,13 @@ int runAutomaticJoin(Settings& s, qui::Console* con,
                    rendezvousOnly);
 }
 
-bool queryHostSpectateInfo(const std::string& ip, uint16_t port,
-                           SpectateInfo& out, std::string& error,
-                           ClientIntentKind requestIntent =
-                               INTENT_SPECTATE) {
+enum class SpectateQuery : uint8_t { Refused, NoAnswer, Cancelled };
+
+bool queryHostSpectateInfoOnce(const std::string& ip, uint16_t port,
+                               SpectateInfo& out, std::string& error,
+                               ClientIntentKind requestIntent,
+                               qui::Console* con, SpectateQuery& failure) {
+    failure = SpectateQuery::Refused;
     QLOG("[spectate-discovery] stage=start target=%s:%u timeoutMs=8000",
          ip.c_str(), static_cast<unsigned>(port));
     if (!netInit()) {
@@ -10189,8 +10500,10 @@ bool queryHostSpectateInfo(const std::string& ip, uint16_t port,
     }
     qnet::UdpControlLink probeLink;
     std::string dialError;
-    if (!dialHostControl(probeSocket, advertised, probeLink, nullptr, 8000,
+    failure = SpectateQuery::NoAnswer;
+    if (!dialHostControl(probeSocket, advertised, probeLink, con, 8000,
                          dialError, "spectator-discovery")) {
+        if (dialError == "Cancelled") failure = SpectateQuery::Cancelled;
         error = "The host's caster did not answer at " + ip + ":"
               + std::to_string(port)
               + ". Check that they are still hosting on that exact port and "
@@ -10219,6 +10532,7 @@ bool queryHostSpectateInfo(const std::string& ip, uint16_t port,
     }
     VersionConfig hostVer{};
     if (!bodyAs(rx, hostVer) || hostVer.protocolVersion != kProtocolVersion) {
+        failure = SpectateQuery::Refused;
         error = "the host runs a different version - update the older side";
         QLOG("[spectate-discovery] stage=version result=mismatch host=%u "
              "local=%u bodyBytes=%zu",
@@ -10277,6 +10591,31 @@ bool queryHostSpectateInfo(const std::string& ip, uint16_t port,
          static_cast<unsigned>(out.presence.flags));
     probeLink.closeGraceful();
     return true;
+}
+
+bool queryHostSpectateInfo(const std::string& ip, uint16_t port,
+                           SpectateInfo& out, std::string& error,
+                           ClientIntentKind requestIntent = INTENT_SPECTATE,
+                           qui::Console* con = nullptr,
+                           SpectateQuery* failureOut = nullptr,
+                           unsigned attempts = 3) {
+    constexpr uint64_t kRetryWithinMs = 12000;
+    const uint64_t startedMs = nowUs() / 1000ull;
+    SpectateQuery failure = SpectateQuery::Refused;
+    for (unsigned attempt = 1;; ++attempt) {
+        if (queryHostSpectateInfoOnce(ip, port, out, error, requestIntent, con,
+                                      failure)) {
+            return true;
+        }
+        if (failureOut != nullptr) *failureOut = failure;
+        if (failure != SpectateQuery::NoAnswer || attempt >= attempts
+            || nowUs() / 1000ull - startedMs >= kRetryWithinMs) {
+            return false;
+        }
+        QLOG("[spectate-discovery] stage=retry attempt=%u/%u reason='%s'",
+             attempt + 1u, attempts, error.c_str());
+        Sleep(250);
+    }
 }
 
 bool validLivePresenceImpl(const LivePresence& presence) {
@@ -10484,6 +10823,9 @@ int runSpectator(const Settings& s, uint32_t sessionId,
     target.simulationContract = qipc::kRuntimeCompatibilityId;
     target.compatibilityIdentity = localCompatibility;
     target.preferJoinLatest = joinLatest;
+    target.onHostApprovalPending = [con] {
+        info(con, "Waiting for the host to let you watch (Esc cancels)...");
+    };
     if (target.relayHostText.empty()) {
         Endpoint relayServer;
         std::string relayError;
@@ -13862,12 +14204,23 @@ int interactive() {
                      ip.c_str(), static_cast<unsigned>(port));
                 s.joinIp = ip; s.joinPort = port; s.save();
                 bool watching = true;
+                bool waitingForMatch = false;
                 while (watching) {
                     SpectateInfo info{};
                     std::string why;
-                    if (!queryHostSpectateInfo(ip, port, info, why)) {
-                        con.message("Can't watch right now", why);
-                        break;
+                    SpectateQuery failure = SpectateQuery::Refused;
+                    if (!queryHostSpectateInfo(ip, port, info, why,
+                                               INTENT_SPECTATE, &con, &failure,
+                                               waitingForMatch ? 1u : 3u)) {
+                        if (failure == SpectateQuery::Cancelled) break;
+                        // between two matches the host is busy for a moment: someone who chose to wait keeps waiting
+                        if (!waitingForMatch
+                            || failure != SpectateQuery::NoAnswer) {
+                            con.message("Can't watch right now", why);
+                            break;
+                        }
+                        info = {};
+                        info.state = SPECTATE_NO_MATCH;
                     }
                     if (info.state == SPECTATE_LIVE) {
                         if (info.keyLow == 0 && info.keyHigh == 0) {
@@ -13890,16 +14243,19 @@ int interactive() {
                                      /*hostControlPort*/ port);
                         break;
                     }
-                    const int choice = con.menu(
-                        "No match is running at " + ip,
-                        { "Join as the opponent",
-                          "Wait for their match to start" },
-                        "Back");
-                    if (choice == 0) {
-                        runAutomaticJoin(s, &con);
-                        break;
+                    if (!waitingForMatch) {
+                        const int choice = con.menu(
+                            "No match is running at " + ip,
+                            { "Join as the opponent",
+                              "Wait for their match to start" },
+                            "Back");
+                        if (choice == 0) {
+                            runAutomaticJoin(s, &con);
+                            break;
+                        }
+                        if (choice != 1) break;
+                        waitingForMatch = true;
                     }
-                    if (choice != 1) break;
                     con.status("Waiting for a match to start at " + ip
                                + " - Esc cancels...");
                     for (int slice = 0; slice < 40; ++slice) {

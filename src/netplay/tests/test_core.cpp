@@ -1428,10 +1428,117 @@ QNP_TEST(CoreMeasuresRttTimesOutAndReliablyRepeatsTerminalError) {
                        MessageType::Disconnect) == nullptr);
 }
 
+QNP_TEST(CoreOutlastsASlowLaunchButStillDropsASilentPeer) {
+    const Endpoint clientEndpoint{ kClientIp, 41000 };
+    const Endpoint hostEndpoint{ kHostIp, 7000 };
+    CoreConfig hostSide = hostConfig();
+    CoreConfig clientSide = clientConfig();
+    hostSide.handshakeTimeoutMs = clientSide.handshakeTimeoutMs = 90000;
+    NetplayCore host(hostSide);
+    NetplayCore client(clientSide);
+
+    (void)host.pollOutbound(1000);
+    (void)host.pollOutbound(61000);
+    QNP_CHECK(!host.hasTerminalError());
+    QNP_REQUIRE(establish(host, client, hostEndpoint, clientEndpoint, 61000));
+
+    (void)host.pollOutbound(71000);
+    QNP_CHECK(!host.hasTerminalError());
+    (void)host.pollOutbound(71001);
+    QNP_CHECK(host.hasTerminalError());
+    QNP_CHECK(host.terminalState().code == TerminalErrorCode::Timeout);
+}
+
+QNP_TEST(CoreFollowsAPeerWhoseRouterChangedItsPort) {
+    const Endpoint clientEndpoint{ kClientIp, 41000 };
+    const Endpoint movedEndpoint{ kClientIp, 41777 };
+    const Endpoint strangerEndpoint{ kClientIp + 1u, 41777 };
+    const Endpoint hostEndpoint{ kHostIp, 7000 };
+    NetplayCore host(hostConfig());
+    NetplayCore client(clientConfig());
+    QNP_REQUIRE(establish(host, client, hostEndpoint, clientEndpoint, 1000));
+
+    const auto ping = [&](const SessionCookie& session, uint32_t sequence) {
+        std::vector<uint8_t> payload, packet;
+        QNP_CHECK(encodePayload(PingPayload{ sequence, 0 }, payload));
+        QNP_CHECK(encodeDatagram(MessageType::Ping, kSession, session,
+                                 sequence, payload, packet));
+        return packet;
+    };
+    const auto genuine = ping(cookie(), 50);
+    const auto forged = ping(SessionCookie{ 1, 2 }, 51);
+    QNP_CHECK(host.onDatagram(clientEndpoint, genuine.data(), genuine.size(),
+                              1000) == IngressResult::Accepted);
+
+    QNP_CHECK(!host.followPeerPort(movedEndpoint, genuine.data(),
+                                   genuine.size(), 2000));
+    QNP_CHECK(!host.followPeerPort(movedEndpoint, forged.data(),
+                                   forged.size(), 4000));
+    QNP_CHECK(!host.followPeerPort(strangerEndpoint, genuine.data(),
+                                   genuine.size(), 4000));
+    QNP_CHECK(host.onDatagram(movedEndpoint, genuine.data(), genuine.size(),
+                              4000) == IngressResult::WrongSource);
+
+    QNP_CHECK(host.followPeerPort(movedEndpoint, genuine.data(),
+                                  genuine.size(), 4000));
+    QNP_CHECK(host.peerEndpoint() == movedEndpoint);
+    QNP_CHECK(host.onDatagram(movedEndpoint, genuine.data(), genuine.size(),
+                              4000) == IngressResult::Accepted);
+    const auto packets = host.pollOutbound(4000);
+    QNP_REQUIRE(!packets.empty());
+    for (const OutboundDatagram& packet : packets)
+        QNP_CHECK(packet.destination == movedEndpoint);
+}
+
+QNP_TEST(CoreFindsTheWorkingPathWhenRepliesToTheFirstPortNeverArrive) {
+    const Endpoint deadPath{ kClientIp, 41000 };
+    const Endpoint livePath{ kClientIp, 41001 };
+    const Endpoint advertised{ kHostIp, 7000 };
+    const Endpoint punched{ kHostIp, 7001 };
+    NetplayCore host(hostConfig());
+    NetplayCore client(clientConfig());
+
+    uint64_t nowMs = 1000;
+    const auto hostTakes = [&](const Endpoint& from,
+                               const std::vector<uint8_t>& bytes) {
+        (void)host.followPeerPort(from, bytes.data(), bytes.size(), nowMs);
+        return host.onDatagram(from, bytes.data(), bytes.size(), nowMs);
+    };
+    for (int round = 0; round < 40; ++round, nowMs += 100) {
+        for (const OutboundDatagram& packet : client.pollOutbound(nowMs)) {
+            if (!client.isEstablished()) {
+                QNP_CHECK(hostTakes(livePath, packet.bytes)
+                          == IngressResult::Accepted);
+                QNP_CHECK(hostTakes(deadPath, packet.bytes)
+                          == IngressResult::Accepted);
+            } else {
+                QNP_CHECK(packet.destination == punched);
+                QNP_CHECK(hostTakes(livePath, packet.bytes)
+                          == IngressResult::Accepted);
+            }
+        }
+        for (const OutboundDatagram& packet : host.pollOutbound(nowMs)) {
+            if (!(packet.destination == livePath)) continue;
+            (void)client.followPeerPort(punched, packet.bytes.data(),
+                                        packet.bytes.size(), nowMs);
+            QNP_CHECK(client.onDatagram(punched, packet.bytes.data(),
+                                        packet.bytes.size(), nowMs)
+                      == IngressResult::Accepted);
+        }
+    }
+    QNP_CHECK(client.isEstablished());
+    QNP_CHECK(client.peerEndpoint() == punched);
+    QNP_CHECK(host.peerEndpoint() == livePath);
+    QNP_CHECK(host.hasRtt());
+    QNP_CHECK(client.hasRtt());
+    QNP_CHECK(!(client.peerEndpoint() == advertised));
+}
+
 QNP_TEST(CoreTimesOutWaitingForHelloFromFirstPollEpoch) {
     CoreConfig config = hostConfig();
     config.pingIntervalMs = 100;
     config.livenessTimeoutMs = 1000;
+    config.handshakeTimeoutMs = 1000;
     NetplayCore host(config);
 
     constexpr uint64_t firstPollMs = 9876543210ull;
@@ -1452,6 +1559,7 @@ QNP_TEST(CoreTimesOutWaitingForHelloAckAndPublishesTerminal) {
     CoreConfig config = clientConfig();
     config.pingIntervalMs = 100;
     config.livenessTimeoutMs = 1000;
+    config.handshakeTimeoutMs = 1000;
     NetplayCore client(config);
 
     constexpr uint64_t firstPollMs = 1234567890ull;

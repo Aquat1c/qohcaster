@@ -63,7 +63,8 @@ bool AutopunchPeerSet::addLookupTarget(const uint32_t targetIpv4NetworkOrder,
 }
 
 bool AutopunchPeerSet::addKnownPeer(const Endpoint& endpoint,
-                                    const uint64_t nowMs) {
+                                    const uint64_t nowMs,
+                                    const bool mayReplaceGuess) {
     if (!_configured) return false;
     if (endpoint.sa.sin_addr.s_addr == 0 || endpoint.sa.sin_port == 0)
         return false;
@@ -74,9 +75,13 @@ bool AutopunchPeerSet::addKnownPeer(const Endpoint& endpoint,
         peer.expiresMs = nowMs + kPunchPeerLifetimeMs;
         return true;
     }
-    if (_peers.size() >= kMaxSourcePunchPeers) return false;
-    if (countForIpv4(endpoint.sa.sin_addr.s_addr)
-        >= kMaxSourcePunchPeersPerIpv4) {
+    const uint32_t address = endpoint.sa.sin_addr.s_addr;
+    if (countForIpv4(address) >= kMaxSourcePunchPeersPerIpv4
+        && !(mayReplaceGuess && evictGuess(address))) {
+        return false;
+    }
+    if (_peers.size() >= kMaxSourcePunchPeers
+        && !(mayReplaceGuess && evictGuess(0u))) {
         return false;
     }
     PunchPeer peer{};
@@ -300,10 +305,13 @@ PunchMappingResult AutopunchPeerSet::acceptMapping(
         return PunchMappingResult::Rebound;
     }
 
-    if (_peers.size() >= kMaxSourcePunchPeers)
-        return PunchMappingResult::RejectedCapacity;
-    if (countForIpv4(mapping.ipv4NetworkOrder) >= kMaxSourcePunchPeersPerIpv4)
+    // a viewer that retries leaves its guessed ports behind: they must not shut out the port the relay really saw
+    if (countForIpv4(mapping.ipv4NetworkOrder) >= kMaxSourcePunchPeersPerIpv4
+        && !evictGuess(mapping.ipv4NetworkOrder)) {
         return PunchMappingResult::RejectedPerIpCapacity;
+    }
+    if (_peers.size() >= kMaxSourcePunchPeers && !evictGuess(0u))
+        return PunchMappingResult::RejectedCapacity;
 
     PunchPeer peer{};
     peer.remoteNodeId = nodeId;
@@ -315,6 +323,25 @@ PunchMappingResult AutopunchPeerSet::acceptMapping(
     peer.immediateBurstPending = true;
     _peers.push_back(peer);
     return PunchMappingResult::AcceptedNew;
+}
+
+bool AutopunchPeerSet::evictGuess(const uint32_t ipv4NetworkOrder) {
+    auto oldest = _peers.end();
+    for (auto it = _peers.begin(); it != _peers.end(); ++it) {
+        if (it->reportedInternalPort != 0 || it->routeProved
+            || it->remoteNodeId != 0) {
+            continue;
+        }
+        if (ipv4NetworkOrder != 0
+            && it->mappedEndpoint.sa.sin_addr.s_addr != ipv4NetworkOrder) {
+            continue;
+        }
+        if (oldest == _peers.end() || it->firstSeenMs < oldest->firstSeenMs)
+            oldest = it;
+    }
+    if (oldest == _peers.end()) return false;
+    _peers.erase(oldest);
+    return true;
 }
 
 size_t AutopunchPeerSet::countForIpv4(uint32_t ipv4NetworkOrder) const {

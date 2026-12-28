@@ -1987,7 +1987,7 @@ TEST(SpectatorTerminalProvesAppliedPostTailState) {
     CHECK(!session.empty());
     CHECK(!archive.empty());
 
-    CHECK(protocol.find("kSpectatorVersion = 5")
+    CHECK(protocol.find("kSpectatorVersion = 6")
           != std::string::npos);
     CHECK(protocol.find("postTailStateHash")
           != std::string::npos);
@@ -2220,7 +2220,7 @@ TEST(JoiningABusyHostOffersToWatchOnCloseAndOnTimeout) {
     const size_t offerInTimeout = host.find("offerLiveSpectate(handled)",
                                             timeoutCase);
     const size_t timeoutGivesUp = host.find(
-        "\"No initial config from host within 5 s\"", timeoutCase);
+        "\"The host stopped answering while the match was being \"", timeoutCase);
     CHECK(offerInTimeout != std::string::npos);
     CHECK(timeoutGivesUp != std::string::npos);
     CHECK(offerInTimeout < timeoutGivesUp);

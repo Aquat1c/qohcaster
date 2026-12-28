@@ -25,6 +25,8 @@ struct SessionStats {
     uint32_t sweepPunchesSent = 0;
     uint32_t punchesReceived = 0;
     uint32_t shiftedPortProbesLearned = 0;
+    uint32_t aliasRegistersSent = 0;
+    uint32_t ownMappingsRejected = 0;
 };
 
 inline constexpr uint64_t kRegisterIntervalMs = 2000;
@@ -33,11 +35,16 @@ inline constexpr uint32_t kPunchBurst = 4;
 inline constexpr uint64_t kPunchIntervalMs = 250;
 inline constexpr uint64_t kPunchWindowMs = 10000;
 
+uint16_t randomAlias();
+
 class AutopunchSession {
 public:
     void configure(uint16_t localPort, const Endpoint& relay);
     void reset();
     bool configured() const { return _configured; }
+
+    // the relay answers with the last socket registered for an address, whichever port was asked for
+    void setAlias(uint16_t port) { _alias = port; _registerSentOnce = false; }
 
     // port is host order (encodeLookup swaps it): a sockaddr port matches no registration and fails silently
     void setTarget(uint32_t ipv4NetworkOrder, uint16_t portHostOrder);
@@ -62,6 +69,7 @@ private:
 
     bool _configured = false;
     uint16_t _localPort = 0;
+    uint16_t _alias = 0;
     Endpoint _relay{};
 
     bool _haveTarget = false;

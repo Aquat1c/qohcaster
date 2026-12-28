@@ -77,6 +77,9 @@ struct ScriptedRouteIo final : RouteIo {
     bool controlExchangeCalled = false;
     std::vector<uint8_t> controlRequestedRoutes;
     size_t controlTransientFailures = 0;
+    size_t controlPendingAnswers = 0;
+    std::map<uint64_t, RouteEndpoint> answersFrom;
+    std::deque<RouteEndpoint> nextAutopunchMappings;
     std::map<uint8_t, ControlAnswer> controlByRoute;
     bool controlReleaseOk = true;
     size_t controlReleaseCount = 0;
@@ -107,6 +110,7 @@ struct ScriptedRouteIo final : RouteIo {
     bool socketDetached = false;
     bool answerAutopunchLookup = false;
     bool autopunchMappingQueued = false;
+    bool autopunchRoundAnswered = false;
     RouteEndpoint autopunchRelay{};
     RouteEndpoint autopunchMapping{};
     RouteEndpoint requiredAutopunchLookup{};
@@ -175,6 +179,7 @@ struct ScriptedRouteIo final : RouteIo {
         if (to == autopunchRelay
             && length == qnet::autopunch::kRegisterBytes) {
             ++autopunchRegisterCount;
+            autopunchRoundAnswered = false;
             return true;
         }
         RouteEndpoint lookupTarget{};
@@ -190,6 +195,7 @@ struct ScriptedRouteIo final : RouteIo {
             autopunchLookupTargets.push_back(lookupTarget);
         }
         if (answerAutopunchLookup && !autopunchMappingQueued
+            && !autopunchRoundAnswered
             && isAutopunchLookup
             && (!requiredAutopunchLookup.valid()
                 || lookupTarget == requiredAutopunchLookup)
@@ -212,13 +218,19 @@ struct ScriptedRouteIo final : RouteIo {
                         &autopunchMapping.ipv4BE,
                         sizeof(autopunchMapping.ipv4BE));
             inbox.push_back(mapping);
-            autopunchMappingQueued = true;
+            autopunchRoundAnswered = true;
+            if (nextAutopunchMappings.empty()) {
+                autopunchMappingQueued = true;
+            } else {
+                autopunchMapping = nextAutopunchMappings.front();
+                nextAutopunchMappings.pop_front();
+            }
             return true;
         }
         if (length == 1) {
             if (punchEcho.count(endpointKey(to))) {
                 Sent echo{};
-                echo.to = to;
+                echo.to = answeringEndpoint(to);
                 echo.bytes.assign(1, 0);
                 inbox.push_back(echo);
             }
@@ -263,6 +275,12 @@ struct ScriptedRouteIo final : RouteIo {
             out.error = "scripted transient control failure";
             return;
         }
+        if (controlPendingAnswers != 0) {
+            --controlPendingAnswers;
+            out = ControlAnswer{};
+            out.outcome = ControlOutcome::Pending;
+            return;
+        }
         const auto specific = controlByRoute.find(target.requestedRoute);
         out = specific != controlByRoute.end()
             ? specific->second : control;
@@ -301,11 +319,16 @@ struct ScriptedRouteIo final : RouteIo {
     }
     void relayRelease() override { relayReleased = true; }
 
+    RouteEndpoint answeringEndpoint(const RouteEndpoint& asked) const {
+        const auto found = answersFrom.find(endpointKey(asked));
+        return found == answersFrom.end() ? asked : found->second;
+    }
+
     void push(const RouteEndpoint& to, qsp::MessageType type,
               const std::vector<uint8_t>& payload,
               const qsp::SessionIdentity& useIdentity) {
         Sent record{};
-        record.to = to;
+        record.to = answeringEndpoint(to);
         if (!qsp::encodeDatagram(type, useIdentity, 1, payload, record.bytes))
             return;
         inbox.push_back(record);
@@ -1255,6 +1278,7 @@ QNP_TEST(preflight_control_outcomes_map_to_distinct_reasons) {
         {ControlOutcome::Expired, PreflightFailure::GrantExpired},
         {ControlOutcome::RateLimited, PreflightFailure::RateLimited},
         {ControlOutcome::Error, PreflightFailure::InternalError},
+        {ControlOutcome::Pending, PreflightFailure::HostDeclined},
     };
     for (const Case& item : cases) {
         SpectateTarget target = baseTarget();
@@ -1563,7 +1587,7 @@ QNP_TEST(preflight_autopunch_lookup_retries_are_paced) {
     QNP_CHECK(io.maximumWaitRequestMs <= 25);
 }
 
-QNP_TEST(preflight_rejects_an_autopunch_mapping_for_another_source_target) {
+QNP_TEST(preflight_accepts_the_hosts_newest_socket_whatever_port_it_names) {
     SpectateTarget target = baseTarget();
     target.requestedRoute = qnet::SPECTATE_ROUTE_PUNCHED;
     target.directRaceMs = 0;
@@ -1576,14 +1600,116 @@ QNP_TEST(preflight_rejects_an_autopunch_mapping_for_another_source_target) {
     mapped.ipv4BE = sourceEndpoint().ipv4BE;
     mapped.port = 43000;
     ScriptedRouteIo io = makeIo(target);
+    io.answerAutopunchLookup = true;
+    io.autopunchRelay = relayEndpoint();
+    io.autopunchMapping = mapped;
+    io.autopunchInternalPort =
+        static_cast<uint16_t>(sourceEndpoint().port + 7);
+    io.answers[endpointKey(mapped)] = Answer::GameStart;
+
+    const SpectatePreflightResult result =
+        preflightSpectateWith(target, 5000, kNeverCancelled, io);
+    QNP_REQUIRE(result.ok);
+    QNP_CHECK(result.confirmedEndpoint == mapped);
+}
+
+QNP_TEST(preflight_keeps_asking_when_the_first_mapping_is_dead) {
+    SpectateTarget target = baseTarget();
+    target.requestedRoute = qnet::SPECTATE_ROUTE_PUNCHED;
+    target.directRaceMs = 0;
+    target.allowPunch = true;
+    target.allowRelayFallback = false;
+    target.punchRelayIpv4BE = kRelayIpv4BE;
+    target.punchRelayPort = kRelayPort;
+
+    RouteEndpoint dead{};
+    dead.ipv4BE = sourceEndpoint().ipv4BE;
+    dead.port = 43000;
+    RouteEndpoint alive = dead;
+    alive.port = 43001;
+    ScriptedRouteIo io = makeIo(target);
+    io.answerAutopunchLookup = true;
+    io.autopunchRelay = relayEndpoint();
+    io.autopunchMapping = dead;
+    io.nextAutopunchMappings.push_back(alive);
+    io.answers[endpointKey(alive)] = Answer::GameStart;
+
+    const SpectatePreflightResult result =
+        preflightSpectateWith(target, 8000, kNeverCancelled, io);
+    QNP_REQUIRE(result.ok);
+    QNP_CHECK(result.confirmedEndpoint == alive);
+}
+
+QNP_TEST(preflight_follows_a_host_that_answers_from_another_port) {
+    for (const bool probeOnly : {false, true}) {
+        SpectateTarget target = baseTarget();
+        target.allowRelayFallback = false;
+        RouteEndpoint shifted = sourceEndpoint();
+        shifted.port = static_cast<uint16_t>(shifted.port + 900);
+        ScriptedRouteIo io = makeIo(target);
+        io.answersFrom[endpointKey(sourceEndpoint())] = shifted;
+        if (probeOnly) {
+            io.punchEcho.insert(endpointKey(sourceEndpoint()));
+            io.answers[endpointKey(shifted)] = Answer::GameStart;
+        } else {
+            io.answers[endpointKey(sourceEndpoint())] = Answer::GameStart;
+        }
+
+        const SpectatePreflightResult result =
+            preflightSpectateWith(target, 5000, kNeverCancelled, io);
+        QNP_REQUIRE(result.ok);
+        QNP_CHECK(result.confirmedEndpoint == shifted);
+    }
+}
+
+QNP_TEST(preflight_waits_while_the_host_decides) {
+    SpectateTarget target = baseTarget();
+    size_t notices = 0;
+    target.onHostApprovalPending = [&notices] { ++notices; };
+    ScriptedRouteIo io = makeIo(target);
+    io.controlPendingAnswers = 20;
+    io.answers[endpointKey(sourceEndpoint())] = Answer::GameStart;
+
+    const SpectatePreflightResult result =
+        preflightSpectateWith(target, 5000, kNeverCancelled, io);
+    QNP_REQUIRE(result.ok);
+    QNP_CHECK(notices == 1);
+    QNP_CHECK(io.controlRequestedRoutes.size() == 21u);
+    QNP_CHECK(result.elapsedMs < 5000u);
+}
+
+QNP_TEST(preflight_can_be_cancelled_while_the_host_decides) {
+    SpectateTarget target = baseTarget();
+    ScriptedRouteIo io = makeIo(target);
+    io.controlPendingAnswers = 1000;
+    const uint64_t startedMs = io.clockMs;
+
+    const SpectatePreflightResult result = preflightSpectateWith(
+        target, 5000, [&] { return io.clockMs - startedMs > 7000; }, io);
+    QNP_CHECK(!result.ok);
+    QNP_CHECK(result.failure == PreflightFailure::Cancelled);
+    QNP_CHECK(io.clockMs - startedMs < 8000);
+}
+
+QNP_TEST(preflight_rejects_an_autopunch_mapping_for_another_address) {
+    SpectateTarget target = baseTarget();
+    target.requestedRoute = qnet::SPECTATE_ROUTE_PUNCHED;
+    target.directRaceMs = 0;
+    target.allowPunch = true;
+    target.allowRelayFallback = false;
+    target.punchRelayIpv4BE = kRelayIpv4BE;
+    target.punchRelayPort = kRelayPort;
+
+    RouteEndpoint mapped{};
+    mapped.ipv4BE = 0x0963A8C0u;
+    mapped.port = 43000;
+    ScriptedRouteIo io = makeIo(target);
     io.control.sourceConfirmedLive = false;
     io.control.hasGrant = false;
     io.control.grant = {};
     io.answerAutopunchLookup = true;
     io.autopunchRelay = relayEndpoint();
     io.autopunchMapping = mapped;
-    io.autopunchInternalPort =
-        static_cast<uint16_t>(sourceEndpoint().port + 1);
     io.answers[endpointKey(mapped)] = Answer::GameStart;
 
     const SpectatePreflightResult result =

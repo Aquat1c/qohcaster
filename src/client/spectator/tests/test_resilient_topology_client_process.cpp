@@ -6193,6 +6193,8 @@ bool runPhaseCParent(const bool pairedActivation = false,
     uint64_t clock = kInitialNowMs;
     uint64_t sequence = 1u;
     SidecarConfig phaseConfig = sidecarConfig();
+    // the retirement proof waits this deadline out: the default is longer than the pump budget
+    phaseConfig.handshakeDeadlineMs = 10000u;
     if (phaseDGrandchild) phaseConfig.maxViewers = 3u;
     SpectatorSidecar sidecar(phaseConfig);
     std::string error;

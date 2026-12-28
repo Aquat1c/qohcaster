@@ -4577,10 +4577,247 @@ void testUnknownViewerReceivesBoundedReject() {
         }
     }
     CHECK_TRUE(deliveredReject);
+    CHECK_EQ(viewer.phase(), ViewerPhase::Connecting);
+    CHECK_EQ(viewer.generation(), 2u);
+
+    CHECK_EQ(archive.appendConfirmed(
+                 gameId, recordFor(1u, firstFrame), nullptr),
+             ArchiveResult::Ok);
+    for (unsigned step = 0; step < 20u && viewer.receivedNextRecord() < 2u; ++step) {
+        now += 25u;
+        for (const auto& p : viewer.pollOutbound(now, 8))
+            (void)source.onDatagram(endpoint, p.bytes.data(), p.bytes.size(), now);
+        for (const auto& p : source.pollOutbound(now, 8))
+            (void)viewer.onDatagram(p.bytes.data(), p.bytes.size(), now);
+    }
+    CHECK_EQ(viewer.phase(), ViewerPhase::Streaming);
+    CHECK_EQ(viewer.receivedNextRecord(), 2u);
+
+    unsigned dropped = 0;
+    for (unsigned step = 0; step < 400u && viewer.phase() != ViewerPhase::Rejected; ++step) {
+        now += 25u;
+        if (viewer.phase() == ViewerPhase::Streaming
+            && source.removeViewer(viewer.viewerId())) {
+            ++dropped;
+        }
+        for (const auto& p : viewer.pollOutbound(now, 8))
+            (void)source.onDatagram(endpoint, p.bytes.data(), p.bytes.size(), now);
+        for (const auto& p : source.pollOutbound(now, 8))
+            (void)viewer.onDatagram(p.bytes.data(), p.bytes.size(), now);
+    }
     CHECK_EQ(viewer.phase(), ViewerPhase::Rejected);
+    CHECK_EQ(dropped, kMaxUnknownViewerResumes + 1u);
     RejectPayload reject{};
     CHECK_TRUE(viewer.rejection(reject));
     CHECK_EQ(reject.reason, RejectReason::UnknownViewer);
+}
+
+struct JumpLane {
+    const uint64_t gameId;
+    const uint32_t firstFrame = 300u;
+    SpectatorArchive archive;
+    std::unique_ptr<SpectatorSource> source;
+    std::unique_ptr<SpectatorViewer> viewer;
+    EndpointId endpoint = 21u;
+    uint64_t now = 5000u;
+    uint32_t nextRecord = 0;
+    uint32_t nextEvent = 0;
+    bool losePlans = false;
+    std::vector<uint8_t> lostPlan;
+
+    static ArchiveConfig archiveConfig() {
+        ArchiveConfig cfg{};
+        cfg.maxGames = 2u;
+        cfg.maxRecordsPerGame = 5000u;
+        cfg.retainAllRecords = true;
+        return cfg;
+    }
+
+    JumpLane(uint64_t id, bool preferLatest, unsigned matches)
+        : gameId(id), archive(archiveConfig()) {
+        CHECK_EQ(archive.beginGame(descriptor(gameId, firstFrame)),
+                 ArchiveResult::Ok);
+        records(5u);
+        for (unsigned i = 0; i < matches; ++i) match(i + 1u);
+        SourceConfig sourceConfig{};
+        sourceConfig.identity = spectatorIdentity();
+        sourceConfig.simulationContract = kSimulationContract;
+        sourceConfig.compatibilityIdentity = compatibilityIdentity();
+        source = std::make_unique<SpectatorSource>(sourceConfig, archive);
+        ViewerConfig viewerConfig{};
+        viewerConfig.identity = spectatorIdentity();
+        viewerConfig.simulationContract = kSimulationContract;
+        viewerConfig.compatibilityIdentity = compatibilityIdentity();
+        viewerConfig.secureRandom = 0x5152535455565758ull ^ id;
+        viewerConfig.preferJoinLatest = preferLatest;
+        viewer = std::make_unique<SpectatorViewer>(viewerConfig);
+        CHECK_TRUE(viewer->begin(gameId));
+    }
+
+    void records(uint32_t count) {
+        for (uint32_t i = 0; i < count; ++i)
+            CHECK_EQ(archive.appendConfirmed(
+                         gameId, recordFor(nextRecord++, firstFrame)),
+                     ArchiveResult::Ok);
+    }
+
+    void match(uint32_t id) {
+        SetEvent started = setEventAt(archive, gameId, nextEvent++, nextRecord,
+                                      firstFrame, SetEventKind::MatchStarted);
+        started.matchId = id;
+        started.valueC = id;
+        MatchStartedJumpMeta meta{};
+        meta.present = true;
+        meta.anchorExact = true;
+        meta.logicalArenaId = 2u;
+        meta.appliedArenaId = 3u;
+        meta.p1Wins = static_cast<uint16_t>(id - 1u);
+        meta.preStateHash = recordFor(nextRecord, firstFrame).stateHash;
+        packMatchStartedJumpMeta(meta, started.valueA, started.valueB,
+                                 started.stateProof);
+        CHECK_EQ(archive.appendEvent(gameId, started), ArchiveResult::Ok);
+        records(10u);
+        SetEvent result = setEventAt(archive, gameId, nextEvent++, nextRecord,
+                                     firstFrame, SetEventKind::MatchResult);
+        result.matchId = id;
+        CHECK_EQ(archive.appendEvent(gameId, result), ArchiveResult::Ok);
+    }
+
+    void step() {
+        now += 25u;
+        for (const auto& p : viewer->pollOutbound(now, 8))
+            (void)source->onDatagram(endpoint, p.bytes.data(), p.bytes.size(), now);
+        for (const auto& p : source->pollOutbound(now, 16)) {
+            if (losePlans && p.type == MessageType::JumpPlan) {
+                lostPlan = p.bytes;
+                continue;
+            }
+            (void)viewer->onDatagram(p.bytes.data(), p.bytes.size(), now);
+        }
+    }
+
+    void run(unsigned steps) {
+        for (unsigned i = 0; i < steps; ++i) step();
+    }
+
+    void play(uint32_t until) {
+        while (viewer->playbackNextRecord() < until) {
+            ConfirmedRecord record{};
+            const bool played = viewer->peekPlaybackRecord(record)
+                && viewer->commitPlaybackRecord(
+                       record.record, record.stateHash, record.stateHash + 1u)
+                    == IngressResult::Accepted;
+            CHECK_TRUE(played);
+            if (!played) return;
+        }
+    }
+};
+
+void testALostJumpPlanNeverHoldsTheStream() {
+    JumpLane lane(0xD101ull, false, 1u);
+    lane.run(40u);
+    CHECK_EQ(lane.viewer->receivedNextRecord(), lane.nextRecord);
+    lane.play(8u);
+    lane.match(2u);
+
+    lane.losePlans = true;
+    CHECK_TRUE(lane.viewer->requestJumpToLatest());
+    for (unsigned i = 0; i < 60u && lane.viewer->jumpRequestInFlight(); ++i)
+        lane.step();
+    CHECK_TRUE(!lane.lostPlan.empty());
+    CHECK_TRUE(!lane.viewer->jumpRequestInFlight());
+    CHECK_TRUE(lane.viewer->consumeJumpRequestNoPlan());
+    lane.run(40u);
+    CHECK_EQ(lane.viewer->phase(), ViewerPhase::Streaming);
+    CHECK_EQ(lane.viewer->receivedNextRecord(), lane.nextRecord);
+    lane.records(30u);
+    lane.run(40u);
+    CHECK_EQ(lane.viewer->receivedNextRecord(), lane.nextRecord);
+
+    CHECK_EQ(lane.viewer->onDatagram(lane.lostPlan.data(), lane.lostPlan.size(),
+                                     lane.now),
+             IngressResult::Accepted);
+    CHECK_TRUE(!lane.viewer->hasJumpPlan());
+    lane.play(12u);
+
+    lane.losePlans = false;
+    CHECK_TRUE(lane.viewer->requestJumpToLatest());
+    for (unsigned i = 0; i < 60u && lane.viewer->jumpRequestInFlight(); ++i)
+        lane.step();
+    JumpPlanPayload plan{};
+    CHECK_TRUE(lane.viewer->jumpPlan(plan));
+    CHECK_EQ(plan.targetMatchId, 2u);
+    CHECK_TRUE(lane.viewer->jumpToTarget(plan));
+    lane.run(40u);
+    CHECK_EQ(lane.viewer->receivedNextRecord(), lane.nextRecord);
+
+    lane.play(plan.targetGameRecord + 2u);
+    lane.match(3u);
+    lane.losePlans = true;
+    lane.lostPlan.clear();
+    CHECK_TRUE(lane.viewer->requestJumpToLatest());
+    for (unsigned i = 0; i < 60u && lane.viewer->jumpRequestInFlight(); ++i)
+        lane.step();
+    CHECK_TRUE(!lane.lostPlan.empty());
+    lane.run(40u);
+    CHECK_EQ(lane.viewer->onDatagram(lane.lostPlan.data(), lane.lostPlan.size(),
+                                     lane.now),
+             IngressResult::Accepted);
+    CHECK_EQ(lane.viewer->phase(), ViewerPhase::Streaming);
+    CHECK_EQ(lane.viewer->receivedNextRecord(), lane.nextRecord);
+}
+
+void testACancelledJumpRequestReleasesTheStream() {
+    JumpLane lane(0xD102ull, false, 1u);
+    lane.run(40u);
+    lane.play(8u);
+    lane.match(2u);
+    lane.losePlans = true;
+    CHECK_TRUE(lane.viewer->requestJumpToLatest());
+    for (unsigned i = 0; i < 20u
+         && lane.viewer->phase() != ViewerPhase::Streaming; ++i) {
+        lane.step();
+    }
+    CHECK_TRUE(lane.viewer->jumpRequestInFlight());
+    lane.viewer->cancelJumpRequest();
+    lane.run(40u);
+    CHECK_EQ(lane.viewer->phase(), ViewerPhase::Streaming);
+    CHECK_EQ(lane.viewer->receivedNextRecord(), lane.nextRecord);
+}
+
+void testAnUnusedJumpPlanReleasesTheStream() {
+    JumpLane lane(0xD103ull, true, 3u);
+    for (unsigned i = 0; i < 80u && !lane.viewer->hasJumpPlan(); ++i)
+        lane.step();
+    JumpPlanPayload plan{};
+    CHECK_TRUE(lane.viewer->jumpPlan(plan));
+    lane.run(40u);
+    CHECK_EQ(lane.viewer->receivedNextRecord(), plan.anchorEntryRecord + 1u);
+    SourceViewerSnapshot held{};
+    CHECK_TRUE(lane.source->viewerSnapshot(lane.viewer->viewerId(), held));
+    CHECK_TRUE(held.caughtUp);
+    lane.play(plan.anchorEntryRecord + 1u);
+    CHECK_TRUE(!lane.viewer->hasJumpPlan());
+    lane.run(60u);
+    CHECK_EQ(lane.viewer->receivedNextRecord(), lane.nextRecord);
+}
+
+void testAHandshakeFollowsTheViewerToAnotherPort() {
+    JumpLane lane(0xD104ull, false, 1u);
+    lane.now += 25u;
+    for (const auto& p : lane.viewer->pollOutbound(lane.now, 8))
+        CHECK_EQ(lane.source->onDatagram(lane.endpoint, p.bytes.data(),
+                                         p.bytes.size(), lane.now),
+                 IngressResult::Accepted);
+    (void)lane.source->pollOutbound(lane.now, 16);
+
+    lane.endpoint = 22u;
+    lane.run(60u);
+    SourceViewerSnapshot snapshot{};
+    CHECK_TRUE(lane.source->viewerSnapshot(lane.viewer->viewerId(), snapshot));
+    CHECK_EQ(snapshot.endpoint, lane.endpoint);
+    CHECK_EQ(lane.viewer->phase(), ViewerPhase::Streaming);
+    CHECK_EQ(lane.viewer->receivedNextRecord(), lane.nextRecord);
 }
 
 void testOnDemandJumpToLatestSameRosterFromMidGame() {
@@ -5407,6 +5644,10 @@ int main() {
     testJumpPlanCodecAndRejectsMalformed();
     testJoinLatestEndToEndAndAfterArchiveRotation();
     testUnknownViewerReceivesBoundedReject();
+    testALostJumpPlanNeverHoldsTheStream();
+    testACancelledJumpRequestReleasesTheStream();
+    testAnUnusedJumpPlanReleasesTheStream();
+    testAHandshakeFollowsTheViewerToAnotherPort();
     testOnDemandJumpToLatestSameRosterFromMidGame();
     testOnDemandJumpToLatestCrossRosterAndNoPlan();
     testSecondJumpAcceptsDelayedPlanAfterHeartbeat();

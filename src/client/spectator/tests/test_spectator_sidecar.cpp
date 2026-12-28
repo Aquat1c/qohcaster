@@ -1690,8 +1690,10 @@ QNP_TEST(sidecar_truncation_after_a_tail_proof_still_proves_its_prefix) {
     QNP_CHECK(status.truncatedRecords == 0);
 }
 
-QNP_TEST(sidecar_refuses_new_admissions_once_sealed_so_the_drain_can_finish) {
+QNP_TEST(sidecar_a_latecomer_during_the_drain_does_not_prolong_it) {
     Fixture fixture;
+    fixture.config.drainDeadlineMs = 3000;
+    fixture.config.handshakeDeadlineMs = 10000;
     fixture.start();
     fixture.publishStart();
     fixture.publishRecords(30);
@@ -1709,20 +1711,22 @@ QNP_TEST(sidecar_refuses_new_admissions_once_sealed_so_the_drain_can_finish) {
         encodeHello(fixture.identity, 0xCCCC0001ull, 1, 1);
     const IngressOutcome outcome = fixture.sidecar->onDatagram(
         latecomer, hello.data(), hello.size(), fixture.nowMs);
-    QNP_CHECK(outcome == IngressOutcome::AdmissionDenied);
+    QNP_CHECK(outcome == IngressOutcome::Accepted);
     fixture.sidecar->service(fixture.nowMs);
     qsp::RejectReason reason = qsp::RejectReason::InvalidRequest;
-    QNP_CHECK(sawReject(*fixture.transport, latecomer, fixture.identity,
-                        reason));
+    QNP_CHECK(!sawReject(*fixture.transport, latecomer, fixture.identity,
+                         reason));
 
     fixture.run({&attached}, 120);
     QNP_CHECK(attached.complete());
+    QNP_CHECK(fixture.sidecar->status().phase == SidecarPhase::Draining);
+    fixture.run({&attached}, 40);
     const SidecarStatus after = fixture.sidecar->status();
-    QNP_CHECK(after.viewerCount == 0);
     QNP_CHECK(after.viewersCompleted == 1);
     QNP_CHECK(after.viewersDeadlineExpired == 0);
     QNP_CHECK(after.phase == SidecarPhase::Retained);
-    QNP_CHECK(fixture.sidecar->stop( true, fixture.nowMs));
+    QNP_CHECK(after.viewerCount == 1);
+    QNP_CHECK(fixture.sidecar->stop(false, fixture.nowMs));
 
     const SpectatorSidecar::TerminalOutcome* completed = nullptr;
     for (const auto& entry : fixture.sidecar->terminalOutcomes())
@@ -2255,6 +2259,17 @@ QNP_TEST(sidecar_source_autopunch_uses_exact_socket_refreshes_and_filters_qsp) {
                               | static_cast<uint16_t>(packet[1]));
     QNP_CHECK(registeredPort == sidecar.boundPort());
     QNP_CHECK(ntohs(sourceAtRelay.sa.sin_port) == sidecar.boundPort());
+
+    qnet::Endpoint aliasSource;
+    QNP_REQUIRE(relay.waitReadable(500));
+    received = relay.recvFrom(packet, sizeof(packet), aliasSource);
+    QNP_REQUIRE(received
+                == static_cast<int>(qnet::autopunch::kRegisterBytes));
+    const uint16_t aliasPort =
+        static_cast<uint16_t>((static_cast<uint16_t>(packet[0]) << 8)
+                              | static_cast<uint16_t>(packet[1]));
+    QNP_CHECK(aliasPort != sidecar.boundPort());
+    QNP_CHECK(aliasSource == sourceAtRelay);
 
     sidecar.service(startMs + qnet::autopunch::kRegisterIntervalMs - 1);
     QNP_CHECK(!relay.waitReadable(20));
@@ -3231,7 +3246,7 @@ QNP_TEST(sidecar_capacity_is_reserved_by_grants_before_the_viewer_arrives) {
     QNP_CHECK(fixture.sidecar->issueGrant(third, grant, deny, fixture.nowMs));
 }
 
-QNP_TEST(sidecar_never_grants_during_the_sealed_tail_drain) {
+QNP_TEST(sidecar_grants_and_admits_during_the_sealed_tail_drain) {
     Fixture fixture;
     fixture.start(AdmissionPolicy::CodeOnly);
     fixture.publishStart();
@@ -3257,10 +3272,200 @@ QNP_TEST(sidecar_never_grants_during_the_sealed_tail_drain) {
 
     GrantRequest late{};
     late.viewerId = 0xD001u;
-    QNP_CHECK(!fixture.sidecar->issueGrant(
+    QNP_REQUIRE(fixture.sidecar->issueGrant(
         late, grant, deny, fixture.nowMs));
-    QNP_CHECK(deny == AdmissionDenyReason::ServiceExpired);
-    QNP_CHECK(fixture.sidecar->status().reservationCount == 1);
+    const std::vector<uint8_t> lateHello =
+        encodeHello(fixture.identity, late.viewerId, 1, 1);
+    QNP_CHECK(fixture.sidecar->onDatagram(
+                  peer(71, 50801), lateHello.data(), lateHello.size(),
+                  fixture.nowMs)
+              == IngressOutcome::Accepted);
+    QNP_CHECK(fixture.sidecar->status().viewerCount == 2);
+}
+
+QNP_TEST(sidecar_serves_a_finished_set_to_someone_who_arrives_late) {
+    Fixture fixture;
+    fixture.config.drainDeadlineMs = 1000;
+    fixture.start();
+    fixture.publishStart();
+    fixture.publishRecords(40);
+    fixture.publishSeal();
+    fixture.run({}, 200, 20);
+    QNP_REQUIRE(fixture.sidecar->status().phase == SidecarPhase::Retained);
+
+    HarnessViewer late(peer(76, 50810).ipv4BE, 50810, 0xD0100001ull,
+                       fixture.identity);
+    fixture.run({&late}, 100, 20);
+    QNP_CHECK(late.complete());
+    QNP_CHECK(fixture.sidecar->status().viewersCompleted == 1);
+    QNP_CHECK(fixture.sidecar->status().viewersDeadlineExpired == 0);
+}
+
+QNP_TEST(sidecar_drain_lets_a_slow_download_finish) {
+    Fixture fixture;
+    fixture.config.drainDeadlineMs = 500;
+    fixture.config.uploadBudgetBytesPerSecond = 40000;
+    fixture.config.uploadBurstBytes = 4000;
+    fixture.start();
+    fixture.publishStart();
+    fixture.publishRecords(2000);
+
+    HarnessViewer slow(peer(77, 50811).ipv4BE, 50811, 0xD0100002ull,
+                       fixture.identity);
+    fixture.run({&slow}, 10, 20);
+    fixture.publishSeal();
+    fixture.run({&slow}, 30, 20);
+    SidecarStatus status = fixture.sidecar->status();
+    QNP_REQUIRE(!slow.complete());
+    QNP_CHECK(status.phase == SidecarPhase::Retained);
+    QNP_CHECK(status.viewerCount == 1);
+
+    fixture.run({&slow}, 700, 20);
+    QNP_CHECK(slow.complete());
+    QNP_CHECK(fixture.sidecar->status().viewersDeadlineExpired == 0);
+}
+
+QNP_TEST(sidecar_a_viewer_its_source_timed_out_can_come_back) {
+    Fixture fixture;
+    fixture.config.noProgressDeadlineMs = 4000;
+    fixture.start(AdmissionPolicy::CodeOnly);
+    fixture.publishStart();
+    fixture.publishRecords(20);
+
+    HarnessViewer viewer(peer(78, 50812).ipv4BE, 50812, 0xD0100003ull,
+                         fixture.identity);
+    GrantRequest request{};
+    request.viewerId = viewer.viewer->viewerId();
+    request.lifetimeSeconds = 2;
+    qsp::SpectatorGrant grant{};
+    AdmissionDenyReason deny = AdmissionDenyReason::None;
+    QNP_REQUIRE(fixture.sidecar->issueGrant(
+        request, grant, deny, fixture.nowMs));
+    fixture.run({&viewer}, 40, 20);
+    QNP_REQUIRE(fixture.sidecar->status().viewerCount == 1);
+
+    for (int i = 0; i < 260; ++i) {
+        fixture.publishRecords(1);
+        fixture.step({}, 20);
+    }
+    QNP_REQUIRE(fixture.sidecar->status().viewerCount == 0);
+
+    fixture.run({&viewer}, 120, 20);
+    const SidecarStatus status = fixture.sidecar->status();
+    QNP_REQUIRE(status.viewerCount == 1);
+    QNP_CHECK(status.viewers[0].acknowledgedRecord
+              == status.confirmedRecords);
+}
+
+QNP_TEST(sidecar_handshake_follows_the_viewer_to_another_port) {
+    Fixture fixture;
+    fixture.start();
+    fixture.publishStart();
+    fixture.publishRecords(20);
+
+    HarnessViewer viewer(peer(79, 50813).ipv4BE, 50813, 0xD0100004ull,
+                         fixture.identity);
+    fixture.step({&viewer}, 20);
+    fixture.sidecar->service(fixture.nowMs);
+    QNP_REQUIRE(fixture.sidecar->status().viewerCount == 1);
+    fixture.transport->outbound.clear();
+
+    viewer.endpoint.port = 50999;
+    fixture.run({&viewer}, 150, 20);
+    const SidecarStatus status = fixture.sidecar->status();
+    QNP_REQUIRE(status.viewerCount == 1);
+    QNP_CHECK(status.viewers[0].endpoint == viewer.endpoint);
+    QNP_CHECK(status.viewers[0].bytesSent > 0);
+    QNP_CHECK(status.viewers[0].acknowledgedRecord
+              == status.confirmedRecords);
+}
+
+QNP_TEST(sidecar_neighbours_behind_one_router_do_not_park_a_viewer) {
+    Fixture fixture;
+    fixture.config.rateLimits.perIpPacketsPerSecond = 10;
+    fixture.config.rateLimits.perIpBurstPackets = 4;
+    fixture.config.rateLimits.perIpViolationsBeforeCooldown = 8;
+    fixture.config.rateLimits.perIpCooldownMs = 60000;
+    fixture.start();
+    fixture.publishStart();
+    fixture.publishRecords(20);
+
+    HarnessViewer viewer(peer(80, 50814).ipv4BE, 50814, 0xD0100005ull,
+                         fixture.identity);
+    fixture.run({&viewer}, 30, 20);
+    QNP_REQUIRE(fixture.sidecar->status().viewerCount == 1);
+
+    std::vector<uint8_t> junk(100, 0x33);
+    const RouteEndpoint neighbour = peer(80, 50815);
+    IngressOutcome last = IngressOutcome::Accepted;
+    for (int i = 0; i < 40; ++i) {
+        last = fixture.sidecar->onDatagram(neighbour, junk.data(),
+                                           junk.size(), fixture.nowMs);
+    }
+    QNP_REQUIRE(last == IngressOutcome::AddressCooldown);
+
+    fixture.publishRecords(20);
+    fixture.run({&viewer}, 60, 20);
+    const SidecarStatus status = fixture.sidecar->status();
+    QNP_REQUIRE(status.viewerCount == 1);
+    QNP_CHECK(status.viewers[0].acknowledgedRecord
+              == status.confirmedRecords);
+}
+
+QNP_TEST(sidecar_old_rate_violations_do_not_add_up_to_a_cooldown) {
+    Fixture fixture;
+    fixture.config.rateLimits.perIpPacketsPerSecond = 10;
+    fixture.config.rateLimits.perIpBurstPackets = 4;
+    fixture.config.rateLimits.perIpViolationsBeforeCooldown = 8;
+    fixture.config.rateLimits.perIpCooldownMs = 5000;
+    fixture.start();
+
+    std::vector<uint8_t> junk(100, 0x33);
+    const RouteEndpoint endpoint = peer(81, 50816);
+    size_t cooldowns = 0;
+    for (int burst = 0; burst < 30; ++burst) {
+        for (int i = 0; i < 6; ++i) {
+            if (fixture.sidecar->onDatagram(endpoint, junk.data(),
+                                            junk.size(), fixture.nowMs)
+                == IngressOutcome::AddressCooldown) {
+                ++cooldowns;
+            }
+        }
+        fixture.advance(1500);
+    }
+    QNP_CHECK(cooldowns == 0);
+}
+
+QNP_TEST(sidecar_a_request_that_keeps_asking_stays_on_the_hosts_prompt) {
+    Fixture fixture;
+    fixture.config.handshakeDeadlineMs = 1000;
+    fixture.start(AdmissionPolicy::AskHost);
+    GrantRequest request{};
+    request.viewerId = 0xD0100006ull;
+    qsp::SpectatorGrant grant{};
+    AdmissionDenyReason deny = AdmissionDenyReason::None;
+    QNP_CHECK(fixture.sidecar->approvalState(request.viewerId)
+              == ViewerApproval::Unknown);
+    QNP_REQUIRE(fixture.sidecar->issueGrant(
+        request, grant, deny, fixture.nowMs));
+    const uint64_t grantId = grant.grantId;
+    for (int i = 0; i < 5; ++i) {
+        fixture.advance(800);
+        fixture.sidecar->service(fixture.nowMs);
+        QNP_REQUIRE(fixture.sidecar->approvalState(request.viewerId)
+                    == ViewerApproval::Pending);
+        QNP_REQUIRE(fixture.sidecar->issueGrant(
+            request, grant, deny, fixture.nowMs));
+        QNP_CHECK(grant.grantId == grantId);
+    }
+    QNP_REQUIRE(fixture.sidecar->approveViewer(request.viewerId,
+                                               fixture.nowMs));
+    QNP_CHECK(fixture.sidecar->approvalState(request.viewerId)
+              == ViewerApproval::Approved);
+    QNP_REQUIRE(fixture.sidecar->declineViewer(request.viewerId,
+                                               fixture.nowMs));
+    QNP_CHECK(fixture.sidecar->approvalState(request.viewerId)
+              == ViewerApproval::Declined);
 }
 
 QNP_TEST(sidecar_bound_detach_releases_capacity_but_keeps_one_use_tombstone) {
@@ -4885,6 +5090,7 @@ QNP_TEST(sidecar_accepted_hello_retransmit_restarts_the_handshake_deadline) {
                 == IngressOutcome::Accepted);
 
     fixture.advance(1000);
+    fixture.sidecar->service(fixture.nowMs);
     fixture.sidecar->service(fixture.nowMs);
     QNP_CHECK(fixture.sidecar->status().viewerCount == 1);
     QNP_CHECK(fixture.sidecar->status().viewersDeadlineExpired == 0);

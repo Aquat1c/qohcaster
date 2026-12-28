@@ -231,6 +231,13 @@ enum class AdmissionDenyReason : uint8_t {
 
 const char* admissionDenyText(AdmissionDenyReason reason);
 
+enum class ViewerApproval : uint8_t {
+    Unknown = 0,
+    Pending,
+    Approved,
+    Declined,
+};
+
 struct GrantRequest {
     uint64_t viewerId = 0;
     uint32_t resumeRecord = 0;
@@ -557,7 +564,9 @@ struct SidecarConfig {
     uint64_t drainDeadlineMs = 8000;
     uint64_t retentionMs = 120000;
 
-    uint64_t handshakeDeadlineMs = 10000;
+    // the game boots inside the handshake: 10 s dropped viewers on slow machines
+    uint64_t handshakeDeadlineMs = 30000;
+    uint64_t capacityHoldMs = 10000;
     uint64_t noProgressDeadlineMs = 20000;
     uint64_t terminalAckDeadlineMs = 15000;
     uint64_t heartbeatIntervalMs = 1000;
@@ -743,6 +752,7 @@ public:
                     uint64_t nowMs);
 
     std::vector<uint64_t> pendingApprovals() const;
+    ViewerApproval approvalState(uint64_t viewerId) const;
     bool approveViewer(uint64_t viewerId, uint64_t nowMs);
     bool declineViewer(uint64_t viewerId, uint64_t nowMs);
 
@@ -788,6 +798,7 @@ private:
         Bucket packets{};
         Bucket bytes{};
         uint32_t violations = 0;
+        uint64_t lastViolationMs = 0;
         uint64_t cooldownUntilMs = 0;
         size_t viewers = 0;
         uint64_t lastSeenMs = 0;
@@ -921,6 +932,11 @@ private:
                       ViewerServiceState finalState,
                       uint64_t nowMs);
     void removeProvisionalViewer(uint64_t viewerId);
+    void moveViewerEndpoint(ViewerRecord& viewer, uint64_t token,
+                            const RouteEndpoint& endpoint,
+                            const QuotaAddress& quotaAddress,
+                            AddressState& address);
+    uint64_t capacityHoldUntil(uint64_t nowMs) const;
     void retireRelayIngress(uint64_t nowMs);
     void sweepReservations(uint64_t nowMs);
     bool reservationExpired(const Reservation& reservation,
@@ -1138,6 +1154,7 @@ bool sidecarSetAdmissionPolicy(AdmissionPolicy policy);
 bool sidecarKickViewer(uint64_t viewerId);
 bool sidecarRevokeGrant(uint64_t grantId);
 bool sidecarReleaseViewerReservation(uint64_t viewerId);
+ViewerApproval sidecarApprovalState(uint64_t viewerId);
 bool sidecarApproveViewer(uint64_t viewerId);
 bool sidecarDeclineViewer(uint64_t viewerId);
 bool sidecarNoteAdmittedViewer(uint32_t peerIpv4NetworkOrder,

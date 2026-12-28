@@ -289,6 +289,7 @@ struct CandidateProbe {
     uint64_t lastPunchMs = 0;
     bool helloSent = false;
     bool punchEchoed = false;
+    bool guessed = false;
     uint32_t hellosSent = 0;
     uint32_t punchesSent = 0;
     uint32_t answers = 0;
@@ -357,6 +358,8 @@ constexpr uint64_t kRelayLaneReserveMs = 5000;
 constexpr unsigned kControlExchangeAttempts = 3;
 constexpr uint64_t kControlExchangeRetryReserveMs = 12000;
 constexpr uint64_t kControlExchangeRetryPauseMs = 250;
+constexpr uint64_t kApprovalPollMs = 2000;
+constexpr uint64_t kApprovalWaitMs = 180000;
 struct PendingPunchLookup {
     uint64_t lookupId = 0;
     uint64_t targetNodeId = 0;
@@ -480,6 +483,7 @@ PreflightFailure failureForControl(ControlOutcome outcome) {
     case ControlOutcome::Ok: return PreflightFailure::None;
     case ControlOutcome::NoMatch: return PreflightFailure::SourceUnavailable;
     case ControlOutcome::Refused: return PreflightFailure::HostDeclined;
+    case ControlOutcome::Pending: return PreflightFailure::HostDeclined;
     case ControlOutcome::CapacityFull: return PreflightFailure::CapacityFull;
     case ControlOutcome::Unreachable: return PreflightFailure::Unreachable;
     case ControlOutcome::Stale: return PreflightFailure::StaleSession;
@@ -544,6 +548,7 @@ struct Preflight {
     uint16_t localPort = 0;
     bool anyHelloSent = false;
     bool sawForeignSourceTraffic = false;
+    bool learnShiftedPorts = false;
     uint32_t ownObservedPublicIpv4BE = 0;
     uint64_t startMs = 0;
     uint32_t punchRegistersSent = 0;
@@ -655,21 +660,29 @@ struct Preflight {
             && mapping.natPort == localPort) {
             return false;
         }
+        // behind the host's own address the relay can answer with this very socket
+        if (mapping.internalPort == localPort) return false;
         for (const PendingPunchLookup& lookup : pendingPunchLookups) {
             if (lookup.routeGeneration != punchRouteGeneration
                 || nowMs >= lookup.expiresMs) {
                 continue;
             }
-            if (lookup.requestedEndpoint.port != mapping.internalPort
-                || lookup.requestedEndpoint.ipv4BE
-                       != mapping.ipv4NetworkOrder) {
+            // the relay names the host's newest socket, whichever port was asked for
+            if (lookup.requestedEndpoint.ipv4BE != mapping.ipv4NetworkOrder)
                 continue;
-            }
             mapped.ipv4BE = mapping.ipv4NetworkOrder;
             mapped.port = mapping.natPort;
             return mapped.valid();
         }
         return false;
+    }
+
+    bool askedAboutPort(const uint16_t port) const {
+        return std::any_of(
+            pendingPunchLookups.begin(), pendingPunchLookups.end(),
+            [port](const PendingPunchLookup& lookup) {
+                return lookup.requestedEndpoint.port == port;
+            });
     }
 
     void addPunchMapping(const RouteEndpoint& mapped) {
@@ -790,6 +803,36 @@ struct Preflight {
     }
 };
 
+CandidateProbe* learnShiftedSource(Preflight& state,
+                                   const RouteEndpoint& from,
+                                   const uint8_t* bytes,
+                                   const size_t length) {
+    if (!state.learnShiftedPorts || !from.valid()) return nullptr;
+    const bool knownAddress = std::any_of(
+        state.probes.begin(), state.probes.end(),
+        [&](const CandidateProbe& probe) {
+            return probe.candidate.kind != SpectateCandidateKind::Relay
+                && probe.candidate.endpoint.ipv4BE == from.ipv4BE;
+        });
+    if (!knownAddress) return nullptr;
+    if (length != 1) {
+        Datagram datagram{};
+        if (decodeDatagram(bytes, length, state.identity, datagram)
+            != DecodeError::None) {
+            return nullptr;
+        }
+    }
+    const size_t before = state.probes.size();
+    appendCandidate(state.probes, SpectateCandidateKind::Reflexive, from);
+    if (state.probes.size() == before) return nullptr;
+    state.probes.back().guessed = true;
+    QLOG("[spectator-route] stage=shifted-port elapsed=%llums from=%s:%u",
+         static_cast<unsigned long long>(state.elapsedMs()),
+         qnet::formatIpv4BE(from.ipv4BE).c_str(),
+         static_cast<unsigned>(from.port));
+    return &state.probes.back();
+}
+
 int pumpRace(Preflight& state,
              uint64_t deadlineMs,
              PreflightFailure& failure,
@@ -829,8 +872,14 @@ int pumpRace(Preflight& state,
                          static_cast<unsigned>(mapped.port),
                          static_cast<unsigned>(mapping.internalPort));
                 }
+                const size_t before = state.probes.size();
                 appendCandidate(state.probes, SpectateCandidateKind::Reflexive,
                                 mapped);
+                // may be another socket of the host: its silence says nothing about the key
+                if (state.probes.size() != before
+                    && !state.askedAboutPort(mapping.internalPort)) {
+                    state.probes.back().guessed = true;
+                }
             } else {
                 qnet::autopunch::Mapping decoded{};
                 const bool readable = qnet::autopunch::decodeMapping(
@@ -866,6 +915,11 @@ int pumpRace(Preflight& state,
                 break;
             }
         }
+        // the host's router may answer from another port than the one it advertised
+        if (!probe) {
+            probe = learnShiftedSource(state, from, buffer,
+                                       static_cast<size_t>(received));
+        }
         if (!probe) continue;
         ++probe->answers;
         if (probe->firstAnswerMs == 0) {
@@ -888,9 +942,10 @@ int pumpRace(Preflight& state,
             decodeDatagram(buffer, static_cast<size_t>(received),
                            state.identity, datagram);
         if (error != DecodeError::None) {
-            if (error == DecodeError::CookieMismatch
-                || error == DecodeError::SessionMismatch
-                || error == DecodeError::EpochMismatch)
+            if (!probe->guessed
+                && (error == DecodeError::CookieMismatch
+                    || error == DecodeError::SessionMismatch
+                    || error == DecodeError::EpochMismatch))
                 state.sawForeignSourceTraffic = true;
             continue;
         }
@@ -1035,7 +1090,7 @@ SpectatePreflightResult preflightSpectateWith(
     RouteIo& io) {
     Preflight state(target, io, cancelled);
     state.startMs = io.nowMs();
-    const uint64_t deadlineMs = state.startMs + timeoutMs;
+    uint64_t deadlineMs = state.startMs + timeoutMs;
 
     const bool structurallyBoundRelay =
         !target.relayHostText.empty() && target.relayPort != 0
@@ -1091,22 +1146,56 @@ SpectatePreflightResult preflightSpectateWith(
     if (admissionTarget.requestedRoute == 0)
         admissionTarget.requestedRoute = qnet::SPECTATE_ROUTE_DIRECT;
     ControlAnswer answer{};
-    for (unsigned attempt = 1;; ++attempt) {
-        io.controlExchange(admissionTarget, answer);
-        const bool transient =
-            answer.outcome == ControlOutcome::Unreachable
-            || answer.outcome == ControlOutcome::Error;
-        if (!transient || attempt >= kControlExchangeAttempts) break;
-        if (state.isCancelled())
-            return state.finishFailure(PreflightFailure::Cancelled);
-        if (io.nowMs() + kControlExchangeRetryReserveMs >= deadlineMs) break;
-        QLOG("[spectator-route] stage=control-retry attempt=%u/%u "
-             "elapsed=%llums outcome=%u reason='%s'",
-             attempt + 1u, kControlExchangeAttempts,
-             static_cast<unsigned long long>(state.elapsedMs()),
-             static_cast<unsigned>(answer.outcome), answer.error.c_str());
-        io.waitMs(static_cast<unsigned>(kControlExchangeRetryPauseMs));
-    }
+    // the host reads a prompt meanwhile: that time must not come out of the connection budget
+    const auto requestAdmission = [&](const SpectateTarget& request,
+                                      ControlAnswer& out) -> bool {
+        uint64_t pendingSinceMs = 0;
+        for (unsigned attempt = 1;; ++attempt) {
+            const uint64_t askedAtMs = io.nowMs();
+            io.controlExchange(request, out);
+            if (out.outcome == ControlOutcome::Pending) {
+                if (pendingSinceMs == 0) {
+                    pendingSinceMs = askedAtMs;
+                    if (target.onHostApprovalPending)
+                        target.onHostApprovalPending();
+                }
+                if (io.nowMs() - pendingSinceMs >= kApprovalWaitMs) {
+                    out.error = "the host did not answer the request";
+                    break;
+                }
+                const uint64_t askAgainMs = io.nowMs() + kApprovalPollMs;
+                while (io.nowMs() < askAgainMs) {
+                    if (state.isCancelled()) return false;
+                    io.waitMs(25);
+                }
+                attempt = 0;
+                continue;
+            }
+            const bool transient =
+                out.outcome == ControlOutcome::Unreachable
+                || out.outcome == ControlOutcome::Error;
+            if (!transient || attempt >= kControlExchangeAttempts) break;
+            if (state.isCancelled()) return false;
+            if (pendingSinceMs == 0
+                && io.nowMs() + kControlExchangeRetryReserveMs >= deadlineMs) {
+                break;
+            }
+            QLOG("[spectator-route] stage=control-retry attempt=%u/%u "
+                 "elapsed=%llums outcome=%u reason='%s'",
+                 attempt + 1u, kControlExchangeAttempts,
+                 static_cast<unsigned long long>(state.elapsedMs()),
+                 static_cast<unsigned>(out.outcome), out.error.c_str());
+            io.waitMs(static_cast<unsigned>(kControlExchangeRetryPauseMs));
+        }
+        if (pendingSinceMs != 0) {
+            const uint64_t waitedMs = io.nowMs() - pendingSinceMs;
+            state.startMs += waitedMs;
+            deadlineMs += waitedMs;
+        }
+        return true;
+    };
+    if (!requestAdmission(admissionTarget, answer))
+        return state.finishFailure(PreflightFailure::Cancelled);
     if (answer.outcome != ControlOutcome::Ok)
         return state.finishFailure(failureForControl(answer.outcome),
                                    answer.error);
@@ -1261,8 +1350,12 @@ SpectatePreflightResult preflightSpectateWith(
         }
         return state.finishSuccess();
     };
+    state.learnShiftedPorts =
+        target.requestedRoute != qnet::SPECTATE_ROUTE_PUNCHED;
     if (target.requestedRoute != qnet::SPECTATE_ROUTE_RELAY) {
-        uint64_t raceDeadline = state.startMs + target.directRaceMs;
+        // a slow control exchange used to eat this window before the first hello
+        uint64_t raceDeadline = target.directRaceMs != 0
+            ? io.nowMs() + target.directRaceMs : state.startMs;
         if (raceDeadline > deadlineMs) raceDeadline = deadlineMs;
         outcome = raceCandidates(state, raceDeadline, failure, detail);
         if (outcome < 0) return state.finishFailure(failure, detail);
@@ -1312,7 +1405,8 @@ SpectatePreflightResult preflightSpectateWith(
                 return state.finishFailure(PreflightFailure::Cancelled);
             const uint64_t now = io.nowMs();
             sendProbeBursts(state, now);
-            if (!state.havePunchMapping && now >= nextRequestMs) {
+            // the first answer may name a socket nobody reads: keep asking
+            if (now >= nextRequestMs) {
                 const bool registered =
                     io.sendTo(relayEp, reg, sizeof(reg));
                 bool lookupSent = false;
@@ -1379,7 +1473,9 @@ SpectatePreflightResult preflightSpectateWith(
 
     const bool punchProven = std::any_of(
         state.probes.begin(), state.probes.end(),
-        [](const CandidateProbe& probe) { return probe.punchEchoed; });
+        [](const CandidateProbe& probe) {
+            return probe.punchEchoed && !probe.guessed;
+        });
 
     bool relayRefused = false;
     std::string relayError;
@@ -1409,7 +1505,8 @@ SpectatePreflightResult preflightSpectateWith(
                 relayAdmissionTarget.requestedRoute =
                     qnet::SPECTATE_ROUTE_RELAY;
                 ControlAnswer relayAnswer{};
-                io.controlExchange(relayAdmissionTarget, relayAnswer);
+                if (!requestAdmission(relayAdmissionTarget, relayAnswer))
+                    return state.finishFailure(PreflightFailure::Cancelled);
                 if (relayAnswer.outcome != ControlOutcome::Ok) {
                     return state.finishFailure(
                         failureForControl(relayAnswer.outcome),
@@ -1565,9 +1662,8 @@ SpectatePreflightResult preflightSpectateWith(
     state.result.routeSummary = state.raceSummaryLong();
     if (state.isCancelled())
         return state.finishFailure(PreflightFailure::Cancelled);
-    if (state.sawForeignSourceTraffic || punchProven) {
+    if (state.sawForeignSourceTraffic || punchProven)
         return state.finishFailure(PreflightFailure::WrongKey);
-    }
     if (answer.sourceConfirmedLive) {
         std::string extra = state.raceSummaryShort();
         if (relayRefused) extra += "; relay: " + relayError;
@@ -1969,7 +2065,7 @@ void SystemRouteIo::controlExchange(const SpectateTarget& target,
         out.error = "the host declined this spectator";
         return;
     case qnet::SPECTATE_ADMISSION_PENDING:
-        out.outcome = ControlOutcome::Refused;
+        out.outcome = ControlOutcome::Pending;
         out.error = "the host has not approved this spectator yet";
         return;
     case qnet::SPECTATE_ADMISSION_CAPACITY:

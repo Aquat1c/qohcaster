@@ -104,6 +104,11 @@ struct SourceConfig {
     void* migrationGrantContext = nullptr;
 };
 
+inline constexpr uint64_t kHandshakeRefreshWindowMs = 30000;
+inline constexpr uint64_t kJumpPlanResendMs = 100;
+inline constexpr uint64_t kJumpPlanGraceMs = 300;
+inline constexpr uint32_t kMaxUnknownViewerResumes = 4;
+
 struct SourceDatagram {
     EndpointId destination = 0;
     ViewerId viewer = 0;
@@ -203,6 +208,7 @@ private:
         uint64_t lastRecordProgressMs = 0;
         uint64_t lastEventProgressMs = 0;
         uint64_t phaseEnteredMs = 0;
+        uint64_t handshakeStartedMs = 0;
         uint64_t lastHandshakeSendMs = 0;
         uint64_t lastDataSendMs = 0;
         uint64_t lastRecordRepairSendMs = 0;
@@ -496,6 +502,10 @@ private:
     bool _jumpCompleted = false;
     bool _onDemandJumpRequest = false;
     bool _onDemandJumpNoPlan = false;
+    uint32_t _joinLatestGeneration = 0;
+    uint32_t _onDemandGeneration = 0;
+    uint64_t _jumpAnswerSinceMs = 0;
+    uint32_t _unknownViewerResumes = 0;
     bool _hasJumpBase = false;
     uint32_t _jumpBaseRecord = 0;
     uint32_t _jumpBaseEvent = 0;
@@ -518,6 +528,7 @@ private:
                        uint64_t parentRouteActivationId = 0u);
     void clearValidatedParentRouteTransition();
     void beginGeneration();
+    void noteJumpAnswerWithoutPlan(uint64_t nowMs);
     IngressResult drainChain();
     void retainRelayRecord(const ConfirmedRecord& record);
     void retainRelayEvent(const SetEvent& event);

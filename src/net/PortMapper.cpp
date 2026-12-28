@@ -1547,8 +1547,9 @@ void PortMapper::requestUdp(const uint16_t port,
                 }
                 for (uint16_t delta = 1;
                      !added && delta <= 4 && !impl->stop.load(); ++delta) {
+                    // step past neighbours: port + 1 belongs to our own spectator mapping
                     const uint32_t cand =
-                        static_cast<uint32_t>(port) + delta;
+                        static_cast<uint32_t>(port) + delta * 16u;
                     if (cand > 65535u) break;
                     wire::AddMapping mapping{};
                     mapping.externalPort = static_cast<uint16_t>(cand);

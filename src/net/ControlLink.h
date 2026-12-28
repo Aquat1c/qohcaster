@@ -33,6 +33,8 @@ public:
         return rs == Rs::Msg || rs == Rs::Timeout;
     }
 
+    virtual bool flush(int) { return true; }
+
     virtual bool sharesDataSocket() const { return false; }
 
     virtual bool offerDatagram(const uint8_t*, size_t,
@@ -83,6 +85,10 @@ inline constexpr size_t kLinkMaxUnacked = 64;
 
 inline constexpr uint32_t kLinkIdleTimeoutMs = 90000;
 
+inline constexpr uint32_t kLinkUnclaimedIdleMs = 5000;
+
+inline constexpr uint32_t kLinkAcceptSilenceMs = 2500;
+
 inline constexpr size_t kLinkMaxDatagram = 1200;
 
 class UdpControlLink final : public ControlLink {
@@ -117,6 +123,11 @@ public:
 
     bool greeted(const Endpoint& source) const;
 
+    bool ownsNonce(uint64_t nonce) const {
+        return _isHost && nonce != 0 && nonce == _nonce
+            && _state == State::Established;
+    }
+
     bool connect(int timeoutMs);
 
     void poll(int waitMs);
@@ -128,6 +139,7 @@ public:
     int lastError() const override { return _lastErr; }
     void close() override;
     void closeGraceful(int capMs = 1000) override;
+    bool flush(int capMs) override;
     bool sharesDataSocket() const override { return true; }
     bool offerDatagram(const uint8_t* bytes, size_t length,
                        const Endpoint& from) override;
@@ -138,6 +150,10 @@ public:
     bool established() const { return _state == State::Established; }
     const Endpoint& peer() const { return _peer; }
     bool havePeer() const { return _havePeer; }
+    uint64_t inboundSilenceMs(uint64_t nowMs) const {
+        return _lastInboundMs != 0 && nowMs > _lastInboundMs
+            ? nowMs - _lastInboundMs : 0;
+    }
     const std::string& failureText() const { return _failure; }
     bool nonceDegraded() const { return _nonceDegraded; }
 
@@ -215,6 +231,7 @@ public:
     bool isOpen() const { return _udp != nullptr; }
 
     void setForeignSink(ForeignSink sink) { _foreign = std::move(sink); }
+    void setTick(std::function<void()> tick) { _tick = std::move(tick); }
 
     void pump(int waitMs);
 
@@ -248,6 +265,7 @@ private:
     std::vector<Slot> _links;
     ForeignSink _foreign;
     InjectedPump _injectedPump;
+    std::function<void()> _tick;
     uint32_t _rejectedForCapacity = 0;
     uint64_t _datagramsReceived = 0;
     uint64_t _helloDatagramsReceived = 0;

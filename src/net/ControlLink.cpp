@@ -88,11 +88,12 @@ void UdpControlLink::expectPeer(const Endpoint& peer) {
 }
 
 void UdpControlLink::initReliable(uint64_t nowMs) {
-    UdpSock* socket = _udp;
-    Endpoint* peer = &_peer;
     _rel.init(
-        [socket, peer](const uint8_t* data, size_t len) {
-            socket->sendTo(*peer, data, len);
+        [this](const uint8_t* data, size_t len) {
+            if (_udp == nullptr) return;
+            // hearing a path proves one direction only: talking to that address alone can go nowhere
+            for (size_t i = 0; i < _helloTargetCount; ++i)
+                _udp->sendTo(_helloTargets[i], data, len);
         },
         [this](uint8_t innerType, const uint8_t* body, size_t len) {
             Received received;
@@ -117,16 +118,25 @@ void UdpControlLink::close() {
     _udp = nullptr;
 }
 
-void UdpControlLink::closeGraceful(int capMs) {
-    if (_state == State::Established && _udp != nullptr && capMs > 0) {
-        const uint64_t deadlineUs = nowUs() + static_cast<uint64_t>(capMs) * 1000ull;
-        while (nowUs() < deadlineUs && _rel.unackedCount() > 0) {
-            service();
-            drainSocket(nowMsOf());
-            if (_state != State::Established) break;
-            _udp->waitReadable(5);
-        }
+bool UdpControlLink::flush(int capMs) {
+    const uint64_t deadlineUs =
+        nowUs() + static_cast<uint64_t>(capMs > 0 ? capMs : 0) * 1000ull;
+    while (_state == State::Established && _udp != nullptr
+           && _rel.unackedCount() > 0) {
+        service();
+        // a listener owns this socket: reading it here would swallow other peers' packets
+        if (_externalPump) _externalPump(0);
+        else drainSocket(nowMsOf());
+        if (_state != State::Established || _rel.unackedCount() == 0) break;
+        if (nowUs() >= deadlineUs) return false;
+        if (_externalPump) _externalPump(5);
+        else _udp->waitReadable(5);
     }
+    return _state == State::Established;
+}
+
+void UdpControlLink::closeGraceful(int capMs) {
+    if (capMs > 0) (void)flush(capMs);
     close();
 }
 
@@ -194,18 +204,19 @@ bool UdpControlLink::classify(const uint8_t* bytes, size_t length,
         std::memcpy(&hello, body, sizeof(hello));
         _stats.hellosReceived++;
 
-        if (_peerExpected && !(from == _peer)) {
-            _stats.rejected++;
-            return true;
-        }
         if (_state == State::Established) {
-            if (from == _peer && hello.nonce == _nonce) {
+            // one joiner greets every address it knows and a nat may give each its own source port
+            if (ownsNonce(hello.nonce) && addHelloTarget(from)) {
                 LinkHello ack{ kProtocolVersion, _nonce };
-                sendRaw(MSG_LINK_HELLO_ACK, &ack, sizeof(ack));
+                sendRawTo(from, MSG_LINK_HELLO_ACK, &ack, sizeof(ack));
                 _stats.helloAcksSent++;
             } else {
                 _stats.rejected++;
             }
+            return true;
+        }
+        if (_peerExpected && !(from == _peer)) {
+            _stats.rejected++;
             return true;
         }
         if (_state != State::Connecting) { _stats.rejected++; return true; }
@@ -213,6 +224,7 @@ bool UdpControlLink::classify(const uint8_t* bytes, size_t length,
         _peer = from;
         _havePeer = true;
         _nonce = hello.nonce;
+        addHelloTarget(from);
         initReliable(nowMs);
         _state = State::Established;
 
@@ -245,7 +257,11 @@ bool UdpControlLink::classify(const uint8_t* bytes, size_t length,
     }
 
     if (_state != State::Established || !_havePeer) { _stats.rejected++; return true; }
-    if (!(from == _peer)) { _stats.rejected++; return true; }
+    if (!(from == _peer)) {
+        if (!greeted(from)) { _stats.rejected++; return true; }
+        // only the host follows: if both ends chase the last source they can swap paths forever
+        if (_isHost) _peer = from;
+    }
     _rel.onDatagram(type, body, bodyLen, nowMs);
     return true;
 }
@@ -438,7 +454,11 @@ bool dialControlLink(UdpSock& socket, const Endpoint& advertised,
         }
     }
 
-    error = punchRelay != nullptr
+    error = punch.stats().ownMappingsRejected > 0
+            && !punch.havePeerMapping()
+        ? "The host did not answer. This looks like your own internet address: "
+          "a host in the same network has to be joined by its local address."
+        : punchRelay != nullptr
         ? "The host did not answer. It may not be hosting, the address may be "
           "wrong, or neither network allowed a route between you."
         : "The host did not answer, and hole punching was unavailable.";
@@ -481,7 +501,8 @@ void UdpControlListener::dispatch(const uint8_t* bytes, size_t length,
                                   const Endpoint& from, uint64_t nowMs) {
     for (Slot& slot : _links) {
         if (!slot.link) continue;
-        if (slot.link->havePeer() && slot.link->peer() == from) {
+        if (slot.link->havePeer()
+            && (slot.link->peer() == from || slot.link->greeted(from))) {
             if (slot.link->offerDatagram(bytes, length, from)) return;
             break;
         }
@@ -497,6 +518,16 @@ void UdpControlListener::dispatch(const uint8_t* bytes, size_t length,
         return;
     }
     ++_helloDatagramsReceived;
+
+    LinkHello hello{};
+    std::memcpy(&hello, body, sizeof(hello));
+    for (Slot& slot : _links) {
+        // a second link for the same nonce takes the slot the joiner is not talking to and negotiation times out
+        if (slot.link && slot.link->ownsNonce(hello.nonce)) {
+            slot.link->offerDatagram(bytes, length, from);
+            return;
+        }
+    }
 
     if (_links.size() >= kLinkMaxPeers) {
         _rejectedForCapacity++;
@@ -520,6 +551,7 @@ void UdpControlListener::pump(int waitMs) {
     if (_pumping) return;
     _pumping = true;
 
+    if (_tick) _tick();
     if (_injectedPump) {
         _injectedPump(*this);
     } else {
@@ -531,8 +563,15 @@ void UdpControlListener::pump(int waitMs) {
             offerDatagram(buffer, static_cast<size_t>(received), from);
         }
     }
-    for (Slot& slot : _links)
-        if (slot.link) slot.link->service();
+    const uint64_t nowMs = nowMsOf();
+    for (Slot& slot : _links) {
+        if (!slot.link) continue;
+        slot.link->service();
+        // a dialer that gave up sends no goodbye and would hold one of the few slots for the whole idle limit
+        if (!slot.claimed
+            && slot.link->inboundSilenceMs(nowMs) > kLinkUnclaimedIdleMs)
+            slot.link->close();
+    }
 
     for (size_t i = _links.size(); i-- > 0;) {
         Slot& slot = _links[i];
@@ -552,8 +591,10 @@ void UdpControlListener::pump(int waitMs) {
 }
 
 UdpControlLink* UdpControlListener::acceptOne() {
+    const uint64_t nowMs = nowMsOf();
     for (Slot& slot : _links) {
-        if (!slot.claimed && slot.link && slot.link->established()) {
+        if (!slot.claimed && slot.link && slot.link->established()
+            && slot.link->inboundSilenceMs(nowMs) <= kLinkAcceptSilenceMs) {
             slot.claimed = true;
             return slot.link.get();
         }

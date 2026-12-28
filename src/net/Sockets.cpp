@@ -540,7 +540,8 @@ int UdpSock::recvFrom(void* buf, size_t cap, Endpoint& from) {
         if (r != SOCKET_ERROR) return r;
         const int error = WSAGetLastError();
         if (error == WSAEWOULDBLOCK) return 0;
-        if (error == WSAECONNRESET || error == WSAENETRESET) continue;
+        if (error == WSAECONNRESET || error == WSAENETRESET
+            || error == WSAEMSGSIZE) continue;
         if (error == WSAENETDOWN || error == WSAEADDRNOTAVAIL) return 0;
         _lastErr = error;
         return -1;

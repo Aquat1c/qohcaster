@@ -223,7 +223,11 @@ The replay broker's pipe is named after the game PID, so it is created in the pr
 
 ## While the game runs
 
-The caster waits in short slices so the host can copy the share address and the spectator service keeps running. On exit:
+The caster waits in short slices so the host can copy the share address and the spectator service keeps running.
+
+With the Ask me policy a viewer's request opens the prompt "Spectator request" with "Allow this viewer once" and "Decline". The viewer is told at once that the host was asked, and its caster shows that it is waiting and repeats the request. While the prompt is open the caster keeps answering other visitors. The prompt closes by itself when the viewer stops asking or the game ends.
+
+On exit:
 
 - A clean close of the game returns native exit code 1 (0 is also clean). Only those two are normalised to success, and only when no wait or query failed. Every other status is kept exact.
 - The game's own failure journal (`SYSTEM\QOHerror.txt`) is read if it was written after launch, and the file it names is shown.

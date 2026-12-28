@@ -2021,6 +2021,22 @@ static void handleSpectatorDatagram(const sockaddr_in& from,
     }
 }
 
+static bool followPlayerPeerPort(const sockaddr_in& from,
+                                 const uint8_t* bytes,
+                                 size_t length,
+                                 uint64_t nowMs) {
+    EnterCriticalSection(&g_netCs);
+    const bool followed = g_playerCore->followPeerPort(
+        qnetplay::Endpoint{ from.sin_addr.s_addr, ntohs(from.sin_port) },
+        bytes, length, nowMs);
+    LeaveCriticalSection(&g_netCs);
+    if (!followed) return false;
+    QLOG("[netlink] peer port changed: %s -> %s", epStr(g_peer).c_str(),
+         epStr(from).c_str());
+    g_peer = from;
+    return true;
+}
+
 static void handlePlayerDatagram(const sockaddr_in& from,
                                  const uint8_t* bytes,
                                  size_t length,
@@ -2043,10 +2059,10 @@ static void handlePlayerDatagram(const sockaddr_in& from,
         return;
     }
 
-    if (g_spectatorViewerMode || !g_playerCore || !g_netCsInit
-        || !sameEndpoint(from, g_peer)) {
-        if (!g_spectatorViewerMode && g_playerCore && g_netCsInit)
-            InterlockedIncrement(&g_statWrongSourceDrops);
+    if (g_spectatorViewerMode || !g_playerCore || !g_netCsInit) return;
+    if (!sameEndpoint(from, g_peer)
+        && !followPlayerPeerPort(from, bytes, length, nowMs)) {
+        InterlockedIncrement(&g_statWrongSourceDrops);
         return;
     }
 
@@ -3477,6 +3493,8 @@ bool startNetplayLink(const qipc::IpcConfig& cfg) {
         ntohs(cfg.peerPortBE),
     };
     coreConfig.learnPeerPort = false;
+    // this clock starts before the caster's READY and START waits, which may take a minute
+    coreConfig.handshakeTimeoutMs = 90000;
     coreConfig.firstInputFrame = 0;
     coreConfig.maxPastFrames = 1023;
     coreConfig.maxFutureFrames = 120;

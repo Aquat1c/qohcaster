@@ -195,11 +195,11 @@ Source-side AutoPunch runs on the exact UDP socket that serves QSP viewers. A se
 
 - The relay address is an already-resolved IPv4 endpoint. DNS belongs to the caster's bounded resolver, not the service thread. If the caster cannot resolve the relay, AutoPunch stays disabled and direct spectators work normally.
 - `configureSourceAutopunch` is called only after `open()`, because it registers the bound port. It is fail-soft: a failure disables only AutoPunch and supplies an advisory diagnostic; it never closes the viewer socket.
-- Registration is paced but refreshed for the whole sidecar lifetime, including a long wait before the first viewer.
+- Registration is paced but refreshed for the whole sidecar lifetime, including a long wait before the first viewer. Each registration carries a random alias, because the relay answers a lookup with the socket it saw last for an address; without the alias a second match would still be answered with the first match's closed socket. See [Networking and NAT](Networking-and-NAT.md).
 - AutoPunch Mapping and Punch datagrams are consumed in the transport before the sidecar can count, rate-limit or decode them as QSP. At most 32 are consumed per service turn; the rest wait. A one-byte peer punch is transport control, not a QSP datagram.
 - Mapping field zero names the remote target's registration (the viewer), not this socket's local port.
 - A newly learned peer gets an immediate punch burst, even when two peers arrive in one receive batch; the peer set keeps independent timers. A Mapping arms an immediate burst, and the service turn services traversal again so it goes out in the same turn.
-- `noteAdmittedViewer` lets the source start traversal on its own when the control channel admits a viewer, instead of waiting for the relay to notify it. `controlPort` is the port the viewer's control connection came from and `dataPort` is the port its spectator socket is bound to; both are host order and either may be 0. The source asks the relay about the viewer's spectator socket (the viewer registers that port itself, and the request also makes the relay notify the viewer), and at the same time punches at the address it already knows. One outbound datagram is enough on a full-cone or address-restricted NAT; the lookup covers port-restricted NATs. The first burst is sent immediately so the two sides' windows overlap.
+- `noteAdmittedViewer` lets the source start traversal on its own when the control channel admits a viewer, instead of waiting for the relay to notify it. `controlPort` is the port the viewer's control connection came from and `dataPort` is the port its spectator socket is bound to; both are host order and either may be 0. The source asks the relay about the viewer's spectator socket (the viewer registers that port itself, and the request also makes the relay notify the viewer), and at the same time punches at the address it already knows. One outbound datagram is enough on a full-cone or address-restricted NAT; the lookup covers port-restricted NATs. The first burst is sent immediately so the two sides' windows overlap. When the address already has its full number of punch targets, a data port may replace the oldest unproven one, so a viewer that retries is still punched.
 - Lookups must carry this socket's own bound port, so the relay answers this socket and not another socket on the machine that shares the public address.
 
 ### Control-link bridge
@@ -239,7 +239,7 @@ The relay source adapter maps authenticated relay viewers into a reserved non-ro
 `onDatagram` processes one datagram in this order:
 
 0. Service gating, with no decode. A failed or disabled service refuses everything here.
-1. Token buckets, all before any expensive decoding: whole socket, per address, per grant.
+1. Token buckets, all before any expensive decoding: whole socket, then per address for a sender that is not an admitted viewer, or per grant for one that is.
 2. Topology magic check. QSR and its QTA envelope have a dedicated port. A datagram with either magic on the QSP socket is consumed here even when malformed, so the QSP socket never becomes an alternate topology ingress path. The buckets above bound this classifier.
 3. Cheap structural bounds.
 4. The full session-scoped decode and the source dispatch.
@@ -253,6 +253,7 @@ The relay source adapter maps authenticated relay viewers into a reserved non-ro
 | Viewers per IP | 4 |
 | Violations before an address is parked | 64 |
 | Park duration | 10000 ms |
+| Violations forgotten after | 1000 ms without a new one |
 | Tracked addresses | 512 |
 | Per admitted grant | 60 packets/s, burst 16 |
 
@@ -260,6 +261,7 @@ The relay source adapter maps authenticated relay viewers into a reserved non-ro
 - The per-address map is untrusted pre-decode state and never exceeds `maxTrackedAddresses`. When full and no idle slot can be reclaimed, unseen addresses share one stricter overflow bucket. That bucket is configured once for the service lifetime; reconfiguring it per address would hand every spoofed IP a fresh burst.
 - An address first seen through the overflow bucket can become tracked after an idle entry is pruned. Its active viewer count is preserved so the node is not reclaimed while a route is live.
 - A parked address is in cooldown, not just throttled. Other addresses are unaffected.
+- An admitted viewer is not charged to its address and is not parked with it. Several viewers behind one router share an address, and a neighbour that floods must not cut off someone who is already watching.
 - The per-grant bucket applies once the endpoint is known to belong to an admitted viewer. The lookup is by endpoint token and costs no parsing. It throttles; it does not evict.
 - A migration arrives from a token that is not mapped to a viewer yet. It is charged to the existing grant before core authentication, so endpoint changes cannot bypass the per-viewer limiter.
 - Pre-decode ingress ownership and admission-capacity ownership are distinct. The first follows the authenticated relay viewer or the direct IPv4 route; the second may be pinned to the real address the control grant observed.
@@ -274,11 +276,11 @@ The relay source adapter maps authenticated relay viewers into a reserved non-ro
 ### Hello handling
 
 - A delayed old Hello does not rewind a healthy newer generation and does not refresh its liveness.
-- A bare Hello from another endpoint is not an authenticated migration. Routing, generation and per-address ownership are not changed until the source core accepts the packet. After acceptance every outer routing and accounting map is committed as one operation.
+- A bare Hello from another endpoint is not an authenticated migration. Routing, generation and per-address ownership are not changed until the source core accepts the packet. After acceptance every outer routing and accounting map is committed as one operation. The core accepts it only while the viewer is still in its handshake and the generation is the same: the caster greets first and the game continues, and a router may give the second one another port. A Hello that would move a viewer between the direct route and the relay is refused.
 - A same-route retry or resume changes generation transactionally after the core accepts it.
 - A newer authenticated generation invalidates any topology offer or attachment until its InitAck completes. InitAck is the point where a re-bound generation is streaming again; only then may the authority reactivate the same node.
 - Status evidence is generation-scoped. `handshakeResumeRecord` is the cursor accepted in the current generation's Hello and is immutable for that generation. A migration sets a new one.
-- The caster's preflight admits the viewer; the game process that adopts the socket says Hello again seconds later with the same generation; only then can InitAck follow. The handshake deadline is measured from the latest accepted same-generation Hello, but never more than 30000 ms after the first admission, so retransmits cannot pin a slot.
+- The caster's preflight admits the viewer; the game process that adopts the socket says Hello again seconds later with the same generation; only then can InitAck follow. The handshake deadline is measured from the latest same-generation Hello accepted within 30000 ms of the first admission (`kHandshakeRefreshWindowMs`), so retransmits cannot pin a slot.
 - A Hello that is admitted but creates no source viewer state is the source's pre-game "retryable wait" (the viewer arrived before the players cleared the READY barrier and GameStart was published). The sidecar answers it with an explicit waiting Heartbeat. Without that the viewer's caster cannot tell "not started" from "unreachable". This is the Public-policy answer on the direct route; the other policies deny or hold before this point.
 - Replay-window rejects are neither malformed nor liveness.
 - A rejected message is logged with a named result. A rejected ACK matters most: the source then never learns what the viewer is waiting for.
@@ -299,7 +301,7 @@ One shared session cookie is a capability, not admission control. A per-viewer g
 
 - Public on the direct route admits on the session cookie alone with no reservation. A pasted spectate code has no control channel that could have created one.
 - Public over the relay also needs no host reservation. The relay has already redeemed its public bearer token into a fresh per-viewer lease before any QSP reaches the virtual endpoint. The restrictive policies still require the route-bound one-use reservation.
-- AskHost is control-channel only. No production callback can approve a raw QSP identity, so a raw Hello under AskHost fails closed and allocates nothing. A control-issued pending request is answered with a waiting Heartbeat on every Hello retransmit, never a silent drop and never a Reject. Declining afterwards retires the viewer immediately.
+- AskHost is control-channel only. No production callback can approve a raw QSP identity, so a raw Hello under AskHost fails closed and allocates nothing. A control-issued pending request is answered with a waiting Heartbeat on every Hello retransmit, never a silent drop and never a Reject. Declining afterwards retires the viewer immediately. `approvalState` tells the caster whether a viewer is pending, approved, declined or unknown, so the caster can answer a request at once and ask its player afterwards; the viewer repeats the request until the state changes.
 - Disabling admission retires the optional topology authority and root first, because `service()` returns early once admission is disabled and would otherwise strand the QSR socket.
 
 ### Reservations and grants
@@ -307,7 +309,8 @@ One shared session cookie is a capability, not admission control. A per-viewer g
 - `issueGrant` is called by the caster's control channel before the viewer is told anything. The reservation holds a real capacity slot, so a full host fails in the viewer's caster preflight, not after its game window is open. `maxViewers` defaults to 32.
 - A reservation request may carry a viewer id (0 means minted here), a route label and the peer IPv4 for the per-IP quota (0 disables that check).
 - `maxReservations` (256) counts unbound reservations and consumed or revoked tombstones. At the ceiling new grants fail closed until expiry.
-- Control responses can be lost. A repeated request returns the same immutable grant; it never mints a second slot or extends the deadline.
+- An unused reservation holds its capacity slot for `capacityHoldMs` (10000 ms). This is shorter than the handshake deadline, so a viewer who gave up does not block the next one for long.
+- Control responses can be lost. A repeated request returns the same immutable grant; it never mints a second slot or extends the grant's expiry. It renews the 10 s capacity hold, and so does the host's approval, because a viewer who waits for the host keeps asking.
 - A same-viewer route transition replaces the current slot atomically. The replacement is signed and validated first; only then is the old route retired.
 - AUTO fallback is one-way: non-relay first, then relay. The inverse would let an old relay holder use the new direct grant, because the QSP Hello carries no grant id.
 - Direct and punched reservations are bound to the observed public source address. Relay packets arrive through the adapter's virtual address, which is not compared with the control peer's real address.
@@ -319,15 +322,16 @@ One shared session cookie is a capability, not admission control. A per-viewer g
 
 ### Re-attach after a source-side retirement
 
-A one-use grant is right for admission and wrong for recovery. When this source itself retires a viewer for no progress, it re-arms the reservation for 60000 ms (a runtime waits 15 s before it re-hellos).
+A one-use grant is right for admission and wrong for recovery. When this source itself drops a viewer that had been streaming, it re-arms the reservation for 60000 ms (a runtime waits 15 s before it re-hellos).
 
-- Only the source's own timeout earns this. A viewer that left, was declined, revoked, kicked or completed stays spent.
+- The source's own timeouts earn this: idle, no progress, missing terminal ACK, the lag limit and the end of the drain. It does not matter whether the core or the sidecar noticed first. A viewer that left, was declined, revoked, kicked or completed, or never finished its handshake, stays spent.
+- The pass may have expired by then. A set lasts longer than a pass, so the expiry is not checked again inside the window.
 - Inside the window the resume point is checked against this source's own archive chain (`resumePointIsOnOurChain`), not against the original grant, because the viewer is legitimately further along. The check is forward-only and fails closed for a cursor the source cannot prove.
 - It is one second chance: the window is cleared when used.
 
 ### Admission during drain and retention
 
-A viewer arriving during the sealed-tail drain is refused. It holds no prefix for the tail to continue, and each arrival would re-pin a capacity slot and a handshake deadline and keep the closing host's caster alive. Retained still admits: watching a completed match from the start is a product feature and the drain is over by then.
+A viewer is admitted in every phase except Expired and Failed. Watching a completed match from the start is a product feature, and the caster keeps offering the match while its last packets are being delivered. A late arrival does not prolong the drain, which ends at a fixed time (see [Seal, drain, retention, expiry](#seal-drain-retention-expiry)), so it cannot keep the closing host's caster waiting.
 
 ## Egress
 
@@ -343,11 +347,12 @@ A viewer arriving during the sealed-tail drain is refused. It holds no prefix fo
 
 | Deadline | Default | Notes |
 | --- | --- | --- |
-| Handshake | 10000 ms | From the latest accepted same-generation Hello, capped at 30000 ms after first admission |
-| No progress | 20000 ms | Forward progress only |
+| Handshake | 30000 ms | From the latest same-generation Hello accepted within 30000 ms of first admission. The game process starts inside this time, which takes long on a slow machine |
+| Silence | 20000 ms | Checked by the source core, not during the handshake |
+| No progress | 20000 ms | Forward progress only, in records or set events. Not applied during the handshake |
 | Terminal ACK | 15000 ms | |
 
-Stale but valid traffic cannot pin a slot. When there is no archive movement to acknowledge, authenticated equal-cursor ACK heartbeats keep a converged viewer alive in both the core and the outer owner. A viewer retired for no progress is armed for re-attach.
+Stale but valid traffic cannot pin a slot. When there is no archive movement to acknowledge, authenticated equal-cursor ACK heartbeats keep a converged viewer alive in both the core and the outer owner. A viewer held at a jump point has everything it may have, and counts as caught up. A viewer dropped by one of these deadlines while streaming is armed for re-attach.
 
 When a viewer is retired, its topology credential is revoked before its QSP identity is erased. Any viewer that reached source state has spent its grant.
 
@@ -399,8 +404,8 @@ One bounded turn does, in order:
 ### Seal, drain, retention, expiry
 
 - Normal game close: `requestSeal` names the proven canonical boundary. The sidecar takes ownership, seals with the exact post-tail hash and reason, and begins the drain. `hasProof == false` seals a truncation.
-- Drain: a lagging viewer gets `drainDeadlineMs` (8000 ms) after the seal to finish. The sidecar records how every viewer's service ended, clean or not, in a history bounded to the newest 64 retirements. With no viewers the drain completes immediately.
-- `stop(drain)` returns true once every viewer has completed or expired. `drain == false` stops immediately and reports the viewers that were cut off.
+- Drain: a lagging viewer gets `drainDeadlineMs` (8000 ms) after the seal to finish. The sidecar records how every viewer's service ended, clean or not, in a history bounded to the newest 64 retirements. With no viewers the drain completes immediately. When the deadline passes, the service always moves on to Retained. Viewers that are still in their handshake or made progress in the last 2000 ms stay and finish their download from the retained archive; the others are retired and armed for re-attach.
+- `stop(drain)` returns true once the drain is over. `drain == false` stops immediately and reports the viewers that were cut off.
 - The process-wide `stopSidecar(drain=true)` waits on the same `drainDeadlineMs` the service enforces. The foreground game-close handoff therefore blocks for at most that budget.
 - Retention: `retainSidecarAfterGame` completes the drain and then keeps the socket and archive worker alive for `retentionMs` (120000 ms), measured from the seal. Drain time consumes this budget. A late viewer can be admitted during retention but never extends it; expiry cuts it off at the original deadline. A later session replaces the retained or expired owner.
 - After the game exits, a publication disconnect gets 2500 ms to reconnect and report its own terminal or fault. Only then does the sidecar synthesise a truncation.

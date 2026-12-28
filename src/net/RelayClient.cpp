@@ -618,4 +618,75 @@ UdpInbound RelayUdpClient::handleInbound(const uint8_t* bytes, size_t length,
     return UdpInbound::NotHandled;
 }
 
+bool discoverObservedAddress(const Endpoint& relayServer,
+                             const uint64_t timeoutMs, Endpoint& observed,
+                             std::string* error) {
+    publishError({}, error);
+    RoomId room{};
+    if (!generateRoomId(room, error)) return false;
+
+    TcpConn hostConn;
+    TcpConn guestConn;
+    UdpSock udp;
+    RelayPairClient host;
+    RelayPairClient guest;
+    const uint64_t startedMs = GetTickCount64();
+    const auto expired = [&]() {
+        return GetTickCount64() - startedMs >= timeoutMs;
+    };
+    const auto failed = [](const PairPoll poll) {
+        return poll == PairPoll::Closed || poll == PairPoll::Error
+            || poll == PairPoll::Rejected;
+    };
+    const int connectMs = static_cast<int>(timeoutMs);
+    if (!host.begin(hostConn, relayServer, room, LaneDomain::Player,
+                    RelayRole::Host, connectMs, error)) {
+        return false;
+    }
+    while (!host.ready()) {
+        if (failed(host.poll(hostConn, 20, error))) return false;
+        // the relay names no address to a lone host, so this side also plays the guest
+        if (!guest.begun() && host.lastStatus() == WelcomeStatus::Waiting
+            && !guest.begin(guestConn, relayServer, room, LaneDomain::Player,
+                            RelayRole::Client, connectMs, error)) {
+            return false;
+        }
+        if (guest.begun() && !guest.ready()
+            && failed(guest.poll(guestConn, 0, error))) {
+            return false;
+        }
+        if (expired()) {
+            publishError("the relay did not open a discovery room in time",
+                         error);
+            return false;
+        }
+    }
+
+    RelayUdpClient probe;
+    if (!udp.open(0)) {
+        publishError("could not open a discovery socket", error);
+        return false;
+    }
+    if (!probe.configure(host.result(), error)) return false;
+    probe.setDirectPunchEnabled(false);
+    while (!probe.observedRegistration().valid) {
+        if (expired() || probe.observedDiscoveryExhausted()) {
+            publishError("the relay did not report an observed address",
+                         error);
+            return false;
+        }
+        (void)probe.service(udp, GetTickCount64());
+        if (!udp.waitReadable(20)) continue;
+        uint8_t buffer[512];
+        Endpoint from{};
+        const int received = udp.recvFrom(buffer, sizeof(buffer), from);
+        if (received > 0) {
+            (void)probe.handleInbound(buffer, static_cast<size_t>(received),
+                                      from, GetTickCount64());
+        }
+    }
+    observed = probe.observedRegistration().observedPublic;
+    return true;
+}
+
 }

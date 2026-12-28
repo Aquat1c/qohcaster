@@ -15,7 +15,7 @@ Rules and traps:
 
 - Binds are exclusive (`SO_EXCLUSIVEADDRUSE`). A port owned by another application fails at bind with `WSAEADDRINUSE` instead of silently sharing. The error code is captured before the socket is closed.
 - UDP sockets request 256 KiB receive and send buffers (`SO_RCVBUF` and `SO_SNDBUF`, best effort) so bursts during stalls or fades do not overflow the OS queue.
-- UDP connection resets are disabled (`SIO_UDP_CONNRESET`). Windows otherwise turns every ICMP port-unreachable into a queued `WSAECONNRESET`, so one closed punch target would leave dozens of reset notifications in front of valid datagrams from other peers on the same socket. Wine and unusual providers may ignore the option, so `recvFrom` also skips a bounded backlog of `WSAECONNRESET` and `WSAENETRESET` notifications, and treats `WSAENETDOWN` and `WSAEADDRNOTAVAIL` as transient empty reads to tolerate brief Wi-Fi roams.
+- UDP connection resets are disabled (`SIO_UDP_CONNRESET`). Windows otherwise turns every ICMP port-unreachable into a queued `WSAECONNRESET`, so one closed punch target would leave dozens of reset notifications in front of valid datagrams from other peers on the same socket. Wine and unusual providers may ignore the option, so `recvFrom` also skips a bounded backlog of `WSAECONNRESET` and `WSAENETRESET` notifications, and treats `WSAENETDOWN` and `WSAEADDRNOTAVAIL` as transient empty reads to tolerate brief Wi-Fi roams. A datagram larger than the caller's buffer (`WSAEMSGSIZE`) is skipped the same way: a stranger's oversized packet must not look like a dead socket.
 - `UdpSock::drain` discards every queued datagram. It is used before launch so stale hellos from a failed session cannot reach the next game's peer-learn path.
 - `TcpConn::connect` takes a numeric IPv4 only. It must not block on a name lookup inside a timeout sized for a TCP handshake. It distinguishes refused from timed out. `TCP_NODELAY` is set.
 - `TcpConn::sendMsg` gives up after about 5 s of `WSAEWOULDBLOCK`; a wedged peer is an error, not a hang.
@@ -73,7 +73,9 @@ host   -> joiner MSG_LINK_HELLO_ACK  { protocolVersion, nonce echoed }
 - The hello is sent every 100 ms while connecting, to every known address for the peer (up to 8 targets). Adding a new target while connecting sends one hello immediately without waiting for the next retry interval.
 - The nonce comes from the secure random source and is never zero. A degraded draw is reported in the log but does not stop the connection.
 - The client accepts an ack only when both conditions hold. The nonce must match, which ties the answer to this attempt and not an abandoned one. The source must be an address the client sent a hello to. Without the source check anyone who observes a hello could answer from an address of their choice and beat the real host, and the link then carries the session cookies.
-- The host accepts the first well-formed hello and pins that peer. A repeat of the same attempt means the ack was lost, so it answers again. A different source or nonce is a second connector and is ignored: one control channel serves one peer. `expectPeer` restricts the host to one known source.
+- The host accepts the first well-formed hello and pins that peer. A repeat of the same attempt means the ack was lost, so it answers again. A different nonce is a second connector and is ignored: one control channel serves one peer. `expectPeer` restricts the host to one known source for the first hello.
+- The same nonce from another source is the same joiner on another path, not a second one. The joiner greets the advertised and the punched address at once, and a NAT may give each its own source port. The host remembers up to 8 such sources, acks each where it came from, accepts messages from any of them, and replies to the one the joiner last sent from. The joiner accepts messages from every address it greeted.
+- Both ends send every message to every address they have greeted, not only to the one they last heard from. Hearing a path proves one direction only: an address whose packets arrive may be unable to receive ours. The reliable channel drops the duplicates. Only the host moves its preferred address to the last source; if both ends did, they could swap paths forever.
 - The protocol version is carried but not enforced at the link. A mismatch has a useful message at the message layer; failing here would replace it with a silent timeout.
 
 ### Running
@@ -83,16 +85,17 @@ host   -> joiner MSG_LINK_HELLO_ACK  { protocolVersion, nonce echoed }
 - Any well-formed control datagram from the peer counts as liveness.
 - The idle timeout is 90 s (`kLinkIdleTimeoutMs`), not the reliable channel's 10 s. The peer is legitimately silent for a long time in the middle of the handshake while it creates the game process and injects the DLL. The handshake's own waits detect an absent peer promptly; this timeout is only the backstop for a link nobody is waiting on.
 - `recvMsgEx` polls the socket once on every call, in both ownership models, and waits in bounded slices so retransmits and keep-alives keep running inside a long wait. A caller passing timeout 0 returns after that single poll.
-- `closeGraceful` keeps retransmitting until the peer acknowledges the last message or the budget runs out. This is the datagram form of the stream's graceful close.
+- `flush` keeps retransmitting until the peer acknowledges everything sent or the budget runs out, and leaves the link open. `closeGraceful` is `flush` followed by close, the datagram form of the stream's graceful close. The caster flushes the last message of the handshake before it stops serving the link, so a lost final packet does not leave the peer waiting. A link owned by a listener flushes through the listener's pump: reading the shared socket directly would swallow packets of other peers.
 - A link is neither copyable nor movable: the reliable channel's callbacks capture its members.
 
 ### The accept side
 
-`UdpControlListener` serves several conversations on one address: a joiner and spectate probes before a match, spectate probes during one. Two links reading one socket would lose datagrams to each other, so the listener is the only reader and dispatches by source address.
+`UdpControlListener` serves several conversations on one address: a joiner and spectate probes before a match, spectate probes during one. Two links reading one socket would lose datagrams to each other, so the listener is the only reader and dispatches by source address and hello nonce.
 
 - Up to 5 peers (`kLinkMaxPeers`).
-- An established conversation owns its source address. Only a well-formed hello from an unknown source may create a conversation, so stray datagrams cannot occupy slots. A new link is bound to its source before it sees the hello.
+- An established conversation owns its source address. Only a well-formed hello from an unknown source may create a conversation, so stray datagrams cannot occupy slots. A hello whose nonce belongs to a live link joins that link instead: with one link per path, the host would negotiate on the path the joiner is not using, both sides would time out, and the spare links would hold their slots until the idle timeout. A new link is bound to its source before it sees the hello.
 - When every slot is busy a hello is dropped silently; the peer retries.
+- A dialer that gives up sends no goodbye. A link nobody has claimed is closed after 5 s without inbound traffic (`kLinkUnclaimedIdleMs`), so it does not hold a slot for the whole idle timeout, and `accept` does not hand out a link that has been silent for 2.5 s (`kLinkAcceptSilenceMs`).
 - Each link is driven through `setExternalPump`, which the listener installs. A link waiting inside `recvMsgEx` pumps through the listener; a re-entry guard stops it from draining the socket under its own iteration.
 - `accept` returns the oldest established link not yet handed out. The listener keeps driving it until `release`. Links that died unclaimed are dropped; a claimed one stays until the owner releases it so the owner can read the failure.
 - A listener can be built in injected mode: it uses the socket only for replies and receives datagrams through `offerDatagram` from the one owner of the receive queue.
@@ -109,9 +112,30 @@ The lookup is the important one: the relay answers both parties to a lookup, so 
 
 - On a LAN, or against a host with a reachable port, step 1 succeeds on the first hello and the relay is never waited on.
 - The relay's answer is an additional address to greet, never a replacement. The advertised address is often the one that works, and on a LAN it is the only one that can. Later valid mappings are added too (NAT rebinding).
+- Lookups continue every second until the peer itself is heard. The first answer may name a socket nobody reads.
+- An answer that carries this socket's own registration means the relay handed back our own address: both players are behind one router. It is ignored, and if nothing else answers the player is told to join by the host's local address.
 - The punch relay may be null; punching is then off and only direct hellos remain.
 - `onTick` is called about every 100 ms and returns false to cancel.
 - The punch session lives only for the duration of the dial. The link's reference to it is cleared before the function returns, because late relay answers and punch probes are normal.
+
+## From the control link to a running match
+
+The caster drives these waits in [Main.cpp](../src/client/Main.cpp). Each one ends with a reason on both screens; a side that gives up sends its reason and flushes it before it closes.
+
+| Wait | Limit | Notes |
+| --- | --- | --- |
+| Resolving the punch relay's name | retried 10 s after a failure | one failed DNS lookup must not turn punching off for the whole session |
+| Host answer to a new control link | 25 s, or 5 s when a relay fallback is ready | longer than the 20 s the host may still be waiting for a joiner who vanished |
+| Joiner's tuning proposal | 15 s | restarted when the peer's first route probe arrives |
+| Data route on the host | 20 s | longer than the joiner's attempt, so the host does not leave first |
+| Settings screens | none | either player can leave with Esc; the other is told. A silent peer is lost after 10 s, an unattended run gives up after 180 s |
+| First packet between the two games | 90 s | see [Player link](Player-Link.md) |
+
+- Punching runs during all of the negotiation, not only until the control link is up. The host keeps registering, and the joiner keeps punching until the data route is confirmed.
+- The host's first registration with the punch relay waits up to 1.5 s while the router is still being asked to open the control port. Once a socket has sent traffic, some routers keep it on the random outside port they picked and never use the requested one.
+- While the settings screens are open and while the games start, both sides send a small probe (route id 253) over the chosen route every 2 s. Without it a router can forget the mapping before the first match packet.
+- A failed send during route setup is not an error by itself. The deadline decides.
+- A second player who joins a host that is already setting up or playing a match is told that the host is busy.
 
 ## The reliable channel
 
@@ -217,12 +241,14 @@ Byte-order trap: `encodeLookup`, `encodeRegister` and `AutopunchSession::setTarg
 | Constant | Value | Meaning |
 |---|---|---|
 | `kRegisterIntervalMs` | 2000 | re-register well inside the shortest NAT mapping lifetime |
-| `kLookupIntervalMs` | 1000 | keep asking until a mapping arrives |
+| `kLookupIntervalMs` | 1000 | keep asking until the peer itself is heard |
 | `kPunchBurst` | 4 | probes per burst; any single one may be dropped while the NAT builds its mapping |
 | `kPunchIntervalMs` | 250 | time between bursts |
 | `kPunchWindowMs` | 10000 | stop punching after this long without success |
 
 - Registration continues for the whole session. The mapping it maintains is the one the peer is told about.
+- The relay keeps every registration for 15 to 30 s, refreshes an existing one in place, and answers a lookup for an address with the entry that was added last, whichever port was asked for. A socket that registers again under its own port therefore stays behind any newer socket on the same public address, including one that is already closed. `setAlias` makes each registration carry a second packet with a random port number (`randomAlias`): it creates a new last entry, so lookups name the socket that is alive now.
+- Which socket should be last changes with the session. In the lobby it is the control socket. During a match it is the spectator socket, which also accepts control datagrams and hands them to the caster. Both use an alias. Back in the lobby the control socket registers a new alias.
 - Only the side that knows whom it is calling sends lookups. The other side is told anyway, because the relay answers both parties. A host that only registers is waiting to be told and must keep registering.
 - Punching continues until a probe arrives from the peer's mapped address (or from a shifted port on the same peer IPv4, which updates the learned endpoint and triggers one confirmation burst) or the window closes.
 - After burst 0, while the peer is still unreachable and its IPv4 is sweepable (unicast, non-loopback, non-link-local), each burst also sends 4 nearby-port sweep probes rotating through `±1..±8` (clamped to ports `>= 1024`) to punch through symmetric NATs that shift external ports. `RelayUdpClient` applies the same burst-1+ sweep and shifted-port acceptance for direct relay-rendezvous punching.
@@ -240,6 +266,7 @@ A spectator source receives a mapping for every viewer that asks about it, so it
 - Limits: 32 peers, 4 endpoints per public IPv4, 15000 ms peer lifetime. They match the source's default viewer capacity and are transport limits, not admission limits.
 - The source also asks. A caster machine registers twice from one public IPv4 (the player control socket and the spectator sidecar socket), and the relay's notification can reach the wrong socket. So the source sends its own lookup from the sidecar socket for each viewer its control channel told it about (`addLookupTarget`, up to 32 lookups, 10000 ms window per viewer). The answer comes back to that socket and the relay notifies the viewer at the same time. The viewer's spectator port travels in the client intent for this purpose.
 - `addKnownPeer` punches at an address the source already knows without waiting for the relay. On a full-cone or address-restricted NAT that alone opens the return path.
+- Such an address is a guess until something answers from it. A viewer that retries leaves several behind, and they must not fill the four places its public address has. When a cap is reached, a mapping from the relay, or a seed for the viewer's data port, replaces the oldest guess. A seed for its control port does not, and an address that was reported by the relay or has answered is never replaced.
 - The relay is never a lookup target, and a mapping that points back at the relay or at a non-unicast or link-local address is dropped.
 - Asking again for the same viewer restarts its window. A duplicate mapping extends the life of a tracked peer but does not restart a route already proved, and does not disturb other peers.
 - A malformed datagram from the relay is consumed so it cannot be decoded as spectator traffic. A one-byte probe never creates a peer or a viewer; it proves an already tracked endpoint, or updates an unproved peer on the same IPv4 (preferring a port within `±8`).
@@ -247,13 +274,13 @@ A spectator source receives a mapping for every viewer that asks about it, so it
 
 ## Port mapping
 
-Direct hosts run [PortMapper.h](../src/net/PortMapper.h) for both the host control port (exact port required) and the spectator source port (alternate external port allowed on conflict).
+Direct hosts run [PortMapper.h](../src/net/PortMapper.h) for the host control port, the spectator source port and the host's match data port. When a router gives the control port a different outside port, the host screen shows and copies the new address. The outside port of the match socket is offered to the joiner as a public route candidate. The mappings stay while a finished match is retained for late viewers.
 
 It tries three protocols in order:
 
 - **PCP (RFC 6887):** a 60-byte nonce-checked UDP MAP request to the gateway on port 5351. Falls through on timeout or `UNSUPP_VERSION`.
 - **NAT-PMP (RFC 6886):** a 12-byte UDP request to the gateway on port 5351, followed by an external-IP query (op 0) on success.
-- **UPnP IGD v1/v2:** SSDP `M-SEARCH` sent both to multicast `239.255.255.250:1900` and unicast to the gateway on port 1900, an HTTP GET for the device description (supporting `<URLBase>`, `Content-Length` and chunked framing), and a SOAP `AddPortMapping` preferring `WANIPConnection:2` > `WANIPConnection:1` > `WANPPPConnection:1`. Error `725` retries once with a permanent lease (`0`); error `718` tries `AddAnyPortMapping` (on IGD:2) and nearby ports `+1..+4` when alternate ports are enabled. `GetExternalIPAddress` runs after mapping.
+- **UPnP IGD v1/v2:** SSDP `M-SEARCH` sent both to multicast `239.255.255.250:1900` and unicast to the gateway on port 1900, an HTTP GET for the device description (supporting `<URLBase>`, `Content-Length` and chunked framing), and a SOAP `AddPortMapping` preferring `WANIPConnection:2` > `WANIPConnection:1` > `WANPPPConnection:1`. Error `725` retries once with a permanent lease (`0`); error `718` tries `AddAnyPortMapping` (on IGD:2) and the ports `+16`, `+32`, `+48` and `+64` when alternate ports are enabled (`+1` belongs to our own spectator mapping). `GetExternalIPAddress` runs after mapping.
 
 Rules:
 

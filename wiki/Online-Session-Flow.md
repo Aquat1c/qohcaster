@@ -31,16 +31,16 @@ The menu's Host row and the `host` verb use the one-click flow: the direct liste
 1. Preflight of the game files and package artifacts.
 2. Any retained spectator service from an earlier match is stopped first, so both ports can be bound again.
 3. The data socket is opened on an ephemeral port. A failure here is a local resource problem, not a port conflict.
-4. The spectator source socket is prepared. This is best effort: a failure disables spectators only, never the match. See [Spectating](Spectating.md) for the port ladder and router mapping.
-5. The control endpoint opens on the configured port and registers with the punch relay.
+4. The spectator source socket is prepared. This is best effort: a failure disables spectators only, never the match. See [Spectating](Spectating.md) for the port ladder and router mapping. The router is also asked to open the control port and the data socket's port.
+5. The control endpoint opens on the configured port and registers with the punch relay. If the relay's name cannot be resolved, the caster tries again every 10 s and says that players need a reachable port until then.
 6. The host waits on one screen in short slices. Each slice re-registers with the punch relay when due, reads the socket and updates the counter.
 7. A direct client wins immediately. While a relay room is only waiting, a queued direct connection cancels the room before negotiation. Once the relay reports an accepted pair, that pair owns the session and later direct connections are not accepted.
 
-The share address is built without I/O. The public-IP lookup is advisory; a missing, malformed or private result is left out. Up to three LAN interfaces are listed and one slot is reserved for loopback, which also covers the common hairpin failure on one PC. A public IP alone is never combined with the bound port into a public route: a NAT need not preserve the port.
+The share address is built without I/O. The public-IP lookup is advisory; a missing, malformed or private result is left out. Up to three LAN interfaces are listed and one slot is reserved for loopback, which also covers the common hairpin failure on one PC. A public IP alone is never combined with the bound port into a public route: a NAT need not preserve the port. When the router confirmed a port mapping, its outside port is known: the share address then uses the outside control port, and the outside data port is advertised as a public candidate.
 
 When a relay is configured, the room alias is derived from the host's public endpoint as the relay observes it, so both sides can find the same room without a second code. The relay's observation is the authority; the HTTPS public-IP lookup is not used for this.
 
-Handshake-stage failures return the host to waiting. Preflight failures return to the menu.
+Handshake-stage failures return the host to waiting, after the reason has been sent to the joiner. Preflight failures return to the menu.
 
 ## Joining
 
@@ -48,7 +48,9 @@ Handshake-stage failures return the host to waiting. Preflight failures return t
 2. The data socket is opened early; its port goes into the initial config. The control channel gets its own socket.
 3. The joiner dials the host's control endpoint. The dial is the same traversal a spectator uses: direct, then punched through the public relay.
 4. A datagram dial has no "connection refused", so silence is the only failure signal and the budget is the failure detector: 15 s when an automatic relay fallback exists, 20 s when it does not. The budget is long because a host that is still running its own preflight is ordinary, and the fallback is one-way.
-5. A direct listener that answers the link handshake and then produces no player protocol is treated as a direct-route failure when a relay alias is available.
+5. A direct listener that answers the link handshake and then produces no player protocol within 5 s is treated as a direct-route failure when a relay alias is available. Without one the joiner waits 25 s, because the host may be finishing with someone else and can spend 20 s on a joiner who vanished.
+
+A relay room that does not exist or is already taken is reported in plain words, with what to do about it.
 
 ## Control handshake
 
@@ -70,7 +72,9 @@ Order of the exchange:
 
 ### Busy host
 
-While a match runs, the same hosting address answers newcomers. A viewer gets the live spectate information. A would-be joiner gets the same information and its caster offers to watch instead. The host sends the information and closes at once, so on the joiner "the host is mid-match" arrives as a closed link, not a timeout; both endings take the offer when live information arrived first. A plain join probe does not receive restricted spectator secrets. A status query returns only the bounded presence block.
+While a match runs, the same hosting address answers newcomers. A viewer gets the live spectate information. A would-be joiner gets the same information and its caster offers to watch instead. The host sends the information and closes at once, so on the joiner "the host is mid-match" arrives as a closed link, not a timeout; both endings take the offer when live information arrived first. When the host is busy but no match can be watched yet, the joiner is told that the host is busy. A plain join probe does not receive restricted spectator secrets. A status query returns only the bounded presence block.
+
+A viewer's information query is repeated up to 3 times within 12 s when nobody answers. "Wait for their match to start" keeps asking until a match is live or the viewer presses Esc; a host that does not answer for a moment between two matches does not end the wait.
 
 ## Route selection
 
@@ -88,10 +92,14 @@ Racing:
 - A candidate validates at 8 unique replies. After a 300 ms settling window the best robust tail wins, with LAN preferred on an effective tie.
 - The direct candidate race lasts at most 1500 ms. On the relayed path, the race of the host's private LAN candidates against the punched direct peer lasts at most 900 ms.
 - The joiner races the typed endpoint against the host's advertised candidates. The typed endpoint enters first, and the selection keeps the earliest candidate on a tie, so it is displaced only by a candidate that is clearly better or by LAN beating a public hairpin.
+- When no candidate validates in time but some answered, the one with the most replies is used. A lossy route that answers is better than none.
+- Before racing, the joiner makes sure its candidate list was delivered, because the control link is not serviced during the race.
 - When the observed mapping was reached by punching, private candidates are raced against it before establishment, so two peers behind one NAT take the LAN path. The observed mapping stays on an effective tie.
 - The host opens one extra acceptor per client-advertised private candidate, because a Hello from the LAN path arrives from a source the observed-mapping core would reject.
 
-Punch fallback: if the direct race fails, the joiner asks the punch relay for the peer's real external address and races that mapping like any other candidate. The relay answers both sides at once, and the host punches too, which is what makes the two probe bursts cross. The pass is bounded at 4000 ms. A returned probe ends it early. The port is passed to the relay in host byte order; a byte-swapped port matches no registration and is answered with silence.
+Punch fallback: if the direct race fails, the joiner asks the punch relay for the peer's real external address and races that mapping like any other candidate. The relay answers both sides at once, and the host punches too, which is what makes the two probe bursts cross. The pass is bounded at 4000 ms. A returned probe ends it early. The port is passed to the relay in host byte order; a byte-swapped port matches no registration and is answered with silence. The joiner keeps punching after the pass, until the rendezvous on the data socket is done, and greets the punched address as well as the chosen one: a slow path can open late.
+
+Once a route is committed, both sides send a small probe over it every 2 s while the players read the settings and the games start, so routers keep the mapping. If the peer starts to answer from another port of the same address, the caster follows it.
 
 Relay fallback: with a traffic relay configured, a joiner that cannot reach the listener joins the endpoint-derived room. The relayed path still tries hole punching before committing the raw relay route. An unpaired room is retired by the service after 60 seconds. A relayed player match still advertises the ordinary caster address for spectator admission.
 
@@ -137,7 +145,7 @@ Until the host's config arrives the joiner waits on a lobby screen that echoes p
 
 1. The joiner sends its route-bound tuning proposal before either side asks its player, so the host can open the screen concurrently. The proposal carries the joiner's measured requirement.
 2. The joiner's final values travel in the confirm message. They may arrive while the host is still on its screen; the pump keeps them in a one-record mailbox. Route and authorization ceilings cannot change between the proposal and the confirm.
-3. The host waits up to 180 s for the confirm. Thinking time is not a transport failure; a disconnect is still detected at once.
+3. Both sides wait for the other player's decision without a time limit, and Esc leaves with a reason for the other side. Thinking time is not a transport failure; a peer that disconnects or goes silent is still detected. Unattended runs give up after 180 s.
 4. Session floor on the host: with both final values known, the host raises its own rollback to the minimum that keeps its receive direction at full speed against the joiner's delay, capped by its own authorized ceiling. If the joiner's ceiling cannot cover the joiner's receive direction, the host raises its own delay by the remainder. Both run before the commit is sent so the joiner sees the true values.
 5. The host's final tuning rides in the route commit. The joiner never applies the provisional values.
 6. Session floor on the joiner: it raises its own rollback against the host's committed delay. This is local only, and it is applied to the value the launch config is built from.
@@ -175,8 +183,11 @@ After a normal close the sidecar keeps its sealed archive for a bounded late-joi
 | Version or name refused | Error text sent, host returns to waiting |
 | Compatibility mismatch | Refused at identity exchange with cause and remedy |
 | Host is mid-match | Joiner is offered to watch |
+| Host is setting up a match with someone else | Joiner is told the host is busy |
+| Host answers the link but not the handshake | Joiner gives up after 25 s and says the host may be busy |
 | Direct race fails | Punch pass, then relay when configured |
 | Peer silent on the settings screen | Lost after 10 s, host returns to its lobby |
+| A player leaves the settings with Esc | Reason sent to the other side, host returns to its lobby |
 | Joiner cancels in the lobby | Reason sent to the host |
 | Content changed between preflight and launch | Launch refused on this machine |
 | Negotiated data socket cannot be duplicated | Launch fails; it never continues without the socket |

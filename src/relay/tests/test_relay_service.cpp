@@ -12,15 +12,19 @@
 #include "../RelayServiceVerb.h"
 
 #include "../../net/Protocol.h"
+#include "../../net/RelayClient.h"
 #include "../../netplay/WireProtocol.h"
 #include "../../netplay/tests/TestHarness.h"
+#include "../../spectator/SpectatorGrant.h"
 #include "../../spectator/SpectatorProtocol.h"
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace qrelay;
@@ -1578,7 +1582,7 @@ QNP_TEST(relay_spectator_grant_admission_matrix) {
     TcpClient expired;
     QNP_REQUIRE(admitViewer(service, port, room, sourceWelcome,
                             1003, 503, sessionId, expired, welcome, false, 0,
-                            g_wallUnix - 1ull));
+                            g_wallUnix - 120ull));
     QNP_CHECK(welcome.status == SpectatorStatus::GrantExpired);
 
     TcpClient wrongViewer;
@@ -1610,6 +1614,168 @@ QNP_TEST(relay_spectator_grant_admission_matrix) {
                             1006, 506, sessionId, eternal, welcome, false, 0,
                             g_wallUnix + 100000ull));
     QNP_CHECK(welcome.status == SpectatorStatus::GrantRejected);
+
+    service.requestStop();
+    service.drain();
+}
+
+QNP_TEST(relay_accepts_a_pass_from_a_host_whose_clock_is_two_minutes_off) {
+    resetClocks();
+    RelayServiceConfig config = testConfig();
+    config.spectatorLaneEnabled = true;
+    config.maximumViewersPerRoom = 8;
+    RelayService service;
+    std::string error;
+    QNP_REQUIRE(startTestService(service, config, error));
+    const uint16_t port = service.boundPort();
+
+    const RoomId room = testRoom(360);
+    const uint64_t sessionId = 0x51504F4860ull;
+    PairedRoom player;
+    QNP_REQUIRE(pairRoom(service, port, room, player));
+    TcpClient source;
+    SpectatorWelcome sourceWelcome{};
+    QNP_REQUIRE(registerSource(
+        service, port, room, player.hostWelcome.spectatorRegistrationToken,
+        sessionId, source, sourceWelcome));
+    QNP_REQUIRE(sourceWelcome.status == SpectatorStatus::Accepted);
+
+    const auto admit = [&](const uint64_t id, const uint64_t expiryUnix,
+                           TcpClient& viewer) {
+        qnetplay::spectator::SpectatorGrantKey key{};
+        std::memcpy(key.data(), sourceWelcome.grantKey.data(), key.size());
+        SpectatorHello hello{};
+        hello.room = room;
+        hello.party = SpectatorParty::Viewer;
+        hello.route = SpectatorRouteKind::Relay;
+        hello.sessionId = sessionId;
+        hello.grantId = id;
+        hello.viewerId = id;
+        hello.expiryUnix = expiryUnix;
+        hello.sourceGeneration = sourceWelcome.sourceGeneration;
+        qnetplay::spectator::SpectatorGrant grant{};
+        grant.grantId = id;
+        grant.viewerId = id;
+        grant.sessionId = sessionId;
+        grant.expiryUnix = expiryUnix;
+        grant.sourceGeneration = hello.sourceGeneration;
+        grant.route = static_cast<uint8_t>(SpectatorRouteKind::Relay);
+        SpectatorWelcome welcome{};
+        if (!qnetplay::spectator::issueGrant(key, grant))
+            return SpectatorStatus::Unsupported;
+        hello.macLow = grant.macLow;
+        hello.macHigh = grant.macHigh;
+        std::vector<uint8_t> encoded;
+        std::vector<uint8_t> body;
+        if (!qnet::relay::encodeSpectatorHello(hello, encoded)
+            || !viewer.open(port) || !viewer.send(frameRecord(encoded))
+            || !viewer.receiveRecord(service, body)
+            || qnet::relay::decodeSpectatorWelcome(
+                   body.data(), body.size(), welcome) != DecodeError::None) {
+            return SpectatorStatus::Unsupported;
+        }
+        return welcome.status;
+    };
+
+    TcpClient slowClock;
+    TcpClient fastClock;
+    TcpClient tooSlow;
+    TcpClient tooFast;
+    QNP_CHECK(admit(2001, g_wallUnix - 119ull, slowClock)
+              == SpectatorStatus::Waiting);
+    QNP_CHECK(admit(2002, g_wallUnix + 420ull, fastClock)
+              == SpectatorStatus::Waiting);
+    QNP_CHECK(admit(2003, g_wallUnix - 120ull, tooSlow)
+              == SpectatorStatus::GrantExpired);
+    QNP_CHECK(admit(2004, g_wallUnix + 421ull, tooFast)
+              == SpectatorStatus::GrantRejected);
+    QNP_CHECK(service.snapshot().viewers == 2);
+
+    service.requestStop();
+    service.drain();
+}
+
+QNP_TEST(relay_viewer_keeps_watching_after_its_pass_runs_out) {
+    resetClocks();
+    RelayServiceConfig config = testConfig();
+    config.spectatorLaneEnabled = true;
+    config.maximumViewersPerRoom = 8;
+    RelayService service;
+    TestVerifier verifier;
+    service.setSpectatorGrantVerifier(&verifier);
+    std::string error;
+    QNP_REQUIRE(startTestService(service, config, error));
+    const uint16_t port = service.boundPort();
+
+    const RoomId room = testRoom(361);
+    const uint64_t sessionId = 0x51504F4861ull;
+    PairedRoom player;
+    QNP_REQUIRE(pairRoom(service, port, room, player));
+    TcpClient source;
+    SpectatorWelcome sourceWelcome{};
+    QNP_REQUIRE(registerSource(
+        service, port, room, player.hostWelcome.spectatorRegistrationToken,
+        sessionId, source, sourceWelcome));
+    UdpClient sourceUdp;
+    UdpClient viewerUdp;
+    QNP_REQUIRE(sourceUdp.open());
+    QNP_REQUIRE(viewerUdp.open());
+    QNP_REQUIRE(bindSpectatorUdp(
+        service, port, room, SpectatorParty::Source,
+        sourceWelcome.sourceGeneration,
+        sourceWelcome.registrationToken, 0, sourceUdp));
+
+    TcpClient watching;
+    TcpClient absent;
+    SpectatorWelcome watchingWelcome{};
+    SpectatorWelcome absentWelcome{};
+    QNP_REQUIRE(admitViewer(service, port, room, sourceWelcome, 3001, 701,
+                            sessionId, watching, watchingWelcome));
+    QNP_REQUIRE(admitViewer(service, port, room, sourceWelcome, 3002, 702,
+                            sessionId, absent, absentWelcome));
+    QNP_REQUIRE(bindSpectatorUdp(
+        service, port, room, SpectatorParty::Viewer,
+        sourceWelcome.sourceGeneration,
+        watchingWelcome.registrationToken, 701, viewerUdp));
+    QNP_REQUIRE(service.snapshot().viewers == 2);
+
+    g_wallUnix += 3600ull;
+    g_monotonicMs += 5000;
+    for (int turn = 0; turn < 8; ++turn) service.pumpOnce(0);
+    QNP_CHECK(service.snapshot().viewers == 1);
+    QNP_CHECK(absent.closedByPeer(service, 16));
+    QNP_CHECK(watching.valid());
+
+    service.requestStop();
+    service.drain();
+}
+
+QNP_TEST(relay_lone_host_learns_its_observed_address) {
+    resetClocks();
+    RelayService service;
+    std::string error;
+    QNP_REQUIRE(startTestService(service, testConfig(), error));
+    qnet::Endpoint relay{};
+    QNP_REQUIRE(qnet::Endpoint::parse("127.0.0.1", service.boundPort(),
+                                      relay));
+
+    std::atomic<bool> done{false};
+    bool found = false;
+    qnet::Endpoint observed{};
+    std::string discoveryError;
+    std::thread host([&]() {
+        found = qnet::relay::discoverObservedAddress(relay, 5000u, observed,
+                                                     &discoveryError);
+        done = true;
+    });
+    while (!done) service.pumpOnce(5);
+    host.join();
+    QNP_CHECK(found);
+    QNP_CHECK(discoveryError.empty());
+    QNP_CHECK(observed.sa.sin_addr.s_addr == relay.sa.sin_addr.s_addr);
+    for (int turn = 0; turn < 32 && service.snapshot().rooms != 0; ++turn)
+        service.pumpOnce(5);
+    QNP_CHECK(service.snapshot().rooms == 0);
 
     service.requestStop();
     service.drain();
@@ -2543,7 +2709,7 @@ QNP_TEST(relay_topology_admission_matrix) {
         QNP_REQUIRE(admitTopologyNode(service, port, room, authorityWelcome,
                                       0x9004u, 0x73u, sessionId, refused,
                                       welcome, false,
-                                       g_wallUnix - 1u));
+                                      g_wallUnix - 120u));
         QNP_CHECK(welcome.status
                   == qnet::relay::TopologyStatus::GrantExpired);
     }
@@ -2632,6 +2798,57 @@ QNP_TEST(relay_topology_admission_matrix) {
         defaultService.requestStop();
         defaultService.drain();
     }
+
+    service.requestStop();
+    service.drain();
+}
+
+QNP_TEST(relay_topology_node_stays_after_its_pass_runs_out) {
+    resetClocks();
+    RelayService service;
+    std::string error;
+    QNP_REQUIRE(startTestService(service, testConfig(), error));
+    const uint16_t port = service.boundPort();
+    const RoomId room = testRoom(603);
+    PairedRoom paired;
+    QNP_REQUIRE(pairRoom(service, port, room, paired));
+    const uint64_t sessionId = 0x5151515151515161ull;
+    TcpClient authority;
+    qnet::relay::TopologyWelcome authorityWelcome{};
+    QNP_REQUIRE(registerTopologyAuthority(
+        service, port, room,
+        paired.hostWelcome.spectatorRegistrationToken, sessionId, authority,
+        authorityWelcome));
+    UdpClient authorityUdp;
+    UdpClient nodeUdp;
+    QNP_REQUIRE(authorityUdp.open());
+    QNP_REQUIRE(nodeUdp.open());
+    QNP_REQUIRE(bindTopologyUdp(
+        service, port, room, qnet::relay::TopologyParty::Authority,
+        authorityWelcome.authorityGeneration,
+        authorityWelcome.registrationToken, 0, authorityUdp));
+
+    TcpClient node;
+    TcpClient absent;
+    qnet::relay::TopologyWelcome nodeWelcome{};
+    qnet::relay::TopologyWelcome absentWelcome{};
+    QNP_REQUIRE(admitTopologyNode(
+        service, port, room, authorityWelcome, 0x9101u, 0x81u, sessionId,
+        node, nodeWelcome, false, g_wallUnix - 119ull, 0, 0, true));
+    QNP_REQUIRE(admitTopologyNode(
+        service, port, room, authorityWelcome, 0x9102u, 0x82u, sessionId,
+        absent, absentWelcome, false, 0, 0, 0, true));
+    QNP_REQUIRE(bindTopologyUdp(
+        service, port, room, qnet::relay::TopologyParty::Node,
+        authorityWelcome.authorityGeneration, nodeWelcome.registrationToken,
+        0x81u, nodeUdp));
+    QNP_REQUIRE(service.snapshot().topologyNodes == 2u);
+
+    g_wallUnix += 3600ull;
+    g_monotonicMs += 5000;
+    for (int turn = 0; turn < 8; ++turn) service.pumpOnce(0);
+    QNP_CHECK(service.snapshot().topologyNodes == 1u);
+    QNP_CHECK(absent.closedByPeer(service, 16));
 
     service.requestStop();
     service.drain();
