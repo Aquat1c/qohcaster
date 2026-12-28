@@ -1,4 +1,5 @@
 #include "ipc/IpcConfig.h"
+#include "game/AudioVolumePolicy.h"
 #include "game/RuntimeDelayControl.h"
 #include "net/PacingBudget.h"
 #include "net/Protocol.h"
@@ -1597,8 +1598,8 @@ TEST(TrainingWrapperAbiExactlyMirrorsRuntimePod) {
     CHECK_EQ(offsetof(Qoh99TrainingCommandV1, flags),
              offsetof(qtraining::TrainingCommandV1, flags));
 
-    CHECK_EQ(sizeof(Qoh99TrainingStatusV1), 1904u);
-    CHECK_EQ(sizeof(qtraining::TrainingStatusV1), 1904u);
+    CHECK_EQ(sizeof(Qoh99TrainingStatusV1), 1912u);
+    CHECK_EQ(sizeof(qtraining::TrainingStatusV1), 1912u);
     CHECK_EQ(sizeof(qtraining::TrainingStatusV1),
              1104u
                  + ((25u + 3u * qtraining::kTrainingTriggerEventCount)
@@ -1620,7 +1621,8 @@ TEST(TrainingWrapperAbiExactlyMirrorsRuntimePod) {
                  + 3u * sizeof(uint32_t)
                  + 1u * sizeof(uint32_t)
                  + 5u * sizeof(uint32_t)
-                 + 4u * sizeof(uint32_t));
+                 + 4u * sizeof(uint32_t)
+                 + 2u * sizeof(uint32_t));
     CHECK_EQ(sizeof(Qoh99TrainingStatusV1),
              sizeof(qtraining::TrainingStatusV1));
     CHECK_EQ(static_cast<unsigned>(QOH99_TRAINING_STATUS_V1_BASE_SIZE),
@@ -1738,11 +1740,19 @@ TEST(TrainingWrapperAbiExactlyMirrorsRuntimePod) {
                  qtraining::kTrainingStatusV1ExRestoreTargetTier));
     CHECK_EQ(static_cast<unsigned>(
                  QOH99_TRAINING_STATUS_V1_SCENE_HIDE_TIER),
-             static_cast<unsigned>(sizeof(qtraining::TrainingStatusV1)));
+             static_cast<unsigned>(
+                 offsetof(qtraining::TrainingStatusV1, bgmVolume)));
     CHECK_EQ(static_cast<unsigned>(
                  QOH99_TRAINING_STATUS_V1_SCENE_HIDE_TIER),
              static_cast<unsigned>(
                  qtraining::kTrainingStatusV1SceneHideTier));
+    CHECK_EQ(static_cast<unsigned>(
+                 QOH99_TRAINING_STATUS_V1_AUDIO_VOLUME_TIER),
+             static_cast<unsigned>(sizeof(qtraining::TrainingStatusV1)));
+    CHECK_EQ(static_cast<unsigned>(
+                 QOH99_TRAINING_STATUS_V1_AUDIO_VOLUME_TIER),
+             static_cast<unsigned>(
+                 qtraining::kTrainingStatusV1AudioVolumeTier));
     CHECK_EQ(static_cast<unsigned>(
                  QOH99_TRAINING_STATUS_V1_PLAYER_SWAP_TIER),
              static_cast<unsigned>(
@@ -1796,7 +1806,7 @@ TEST(TrainingWrapperAbiExactlyMirrorsRuntimePod) {
                  qtraining::kTrainingStatusV1DebugOverlayTier));
     CHECK_EQ(static_cast<unsigned>(QOH99_TRAINING_COMMAND_COUNT),
              static_cast<unsigned>(qtraining::TrainingCommandKind::Count));
-    CHECK_EQ(static_cast<unsigned>(QOH99_TRAINING_COMMAND_COUNT), 51u);
+    CHECK_EQ(static_cast<unsigned>(QOH99_TRAINING_COMMAND_COUNT), 53u);
     CHECK_EQ(static_cast<unsigned>(QOH99_TRAINING_COMMAND_SET_PLAYER_SWAP),
              static_cast<unsigned>(
                  qtraining::TrainingCommandKind::SetPlayerSwap));
@@ -5169,7 +5179,7 @@ TEST(TrainingWrapperCommandKindsAndCapabilitiesMirrorExactly) {
                  QOH99_TRAINING_COMMAND_SET_FRAME_TRACE_ENABLED),
              static_cast<unsigned>(
                  qtraining::TrainingCommandKind::SetFrameTraceEnabled));
-    CHECK_EQ(static_cast<unsigned>(QOH99_TRAINING_COMMAND_COUNT), 51u);
+    CHECK_EQ(static_cast<unsigned>(QOH99_TRAINING_COMMAND_COUNT), 53u);
     CHECK_EQ(static_cast<unsigned>(QOH99_TRAINING_COMMAND_SET_PLAYER_SWAP),
              static_cast<unsigned>(
                  qtraining::TrainingCommandKind::SetPlayerSwap));
@@ -7480,6 +7490,8 @@ TEST(NativeTrainingMenuReachesThePlayerFacingCommandSurface) {
         "QOH99_TRAINING_COMMAND_SET_HITBOX_DISPLAY",
         "QOH99_TRAINING_COMMAND_SET_FRAME_ADVANTAGE_ENABLED",
         "QOH99_TRAINING_COMMAND_SET_NATIVE_HUD_MASK",
+        "QOH99_TRAINING_COMMAND_SET_BGM_VOLUME",
+        "QOH99_TRAINING_COMMAND_SET_SE_VOLUME",
     };
     for (const char *command : kRequired) {
         CHECK(native.find(command) != std::string::npos);
@@ -9148,4 +9160,112 @@ TEST(TrainingSceneHideHooksAreOfflineOnlyAndZoomSafe) {
         ++hits;
     }
     CHECK_EQ(hits, 1u);
+}
+
+TEST(TrainingAudioVolumePolicyAndDesyncSafety) {
+    CHECK_EQ(qgame::clampAudioVolume(-5), 0u);
+    CHECK_EQ(qgame::clampAudioVolume(42), 42u);
+    CHECK_EQ(qgame::clampAudioVolume(150), 100u);
+
+    {
+        qgame::StoredAudioVolumes stored{};
+        const auto r = qgame::resolveLaunchAudioVolumes(true, 80u, 60u, stored);
+        CHECK_EQ(r.bgm, 80u);
+        CHECK_EQ(r.se, 60u);
+        CHECK(!r.updateStore);
+        CHECK_EQ(r.nextLastCasterBgm, 80u);
+        CHECK_EQ(r.nextLastCasterSe, 60u);
+    }
+    {
+        qgame::StoredAudioVolumes stored{};
+        stored.hasBgm = stored.hasSe = true;
+        stored.hasLastCasterBgm = stored.hasLastCasterSe = true;
+        stored.bgm = 40u;
+        stored.se = 75u;
+        stored.lastCasterBgm = 100u;
+        stored.lastCasterSe = 100u;
+        const auto r = qgame::resolveLaunchAudioVolumes(true, 100u, 100u, stored);
+        CHECK_EQ(r.bgm, 40u);
+        CHECK_EQ(r.se, 75u);
+        CHECK(!r.updateStore);
+    }
+    {
+        qgame::StoredAudioVolumes stored{};
+        stored.hasBgm = stored.hasSe = true;
+        stored.hasLastCasterBgm = stored.hasLastCasterSe = true;
+        stored.bgm = 40u;
+        stored.se = 75u;
+        stored.lastCasterBgm = 100u;
+        stored.lastCasterSe = 100u;
+        const auto r = qgame::resolveLaunchAudioVolumes(true, 25u, 100u, stored);
+        CHECK_EQ(r.bgm, 25u);
+        CHECK_EQ(r.se, 75u);
+        CHECK(r.updateStore);
+        CHECK_EQ(r.nextLastCasterBgm, 25u);
+        CHECK_EQ(r.nextLastCasterSe, 100u);
+    }
+    {
+        qgame::StoredAudioVolumes stored{};
+        stored.hasBgm = stored.hasSe = true;
+        stored.bgm = 30u;
+        stored.se = 55u;
+        const auto r = qgame::resolveLaunchAudioVolumes(false, 100u, 100u, stored);
+        CHECK_EQ(r.bgm, 30u);
+        CHECK_EQ(r.se, 55u);
+        CHECK(!r.updateStore);
+    }
+
+    CHECK(qtraining::isValidCommandKind(qtraining::TrainingCommandKind::SetBgmVolume));
+    CHECK(qtraining::isValidCommandKind(qtraining::TrainingCommandKind::SetSeVolume));
+    CHECK(qtraining::commandMayCoalesce(qtraining::TrainingCommandKind::SetBgmVolume));
+    CHECK(qtraining::commandMayCoalesce(qtraining::TrainingCommandKind::SetSeVolume));
+
+    qtraining::TrainingCommandV1 cmd{};
+    cmd.apiVersion = qtraining::kTrainingApiVersion;
+    cmd.structSize = sizeof(cmd);
+    cmd.commandKind = static_cast<uint32_t>(qtraining::TrainingCommandKind::SetBgmVolume);
+    cmd.value = 0u;
+    CHECK(qtraining::validCommandPayload(cmd));
+    cmd.value = 100u;
+    CHECK(qtraining::validCommandPayload(cmd));
+    cmd.value = 101u;
+    CHECK(!qtraining::validCommandPayload(cmd));
+    cmd.value = 50u;
+    cmd.slotOrSetting = 1u;
+    CHECK(!qtraining::validCommandPayload(cmd));
+    cmd.slotOrSetting = 0u;
+    cmd.flags = 1u;
+    CHECK(!qtraining::validCommandPayload(cmd));
+
+    cmd.commandKind = static_cast<uint32_t>(qtraining::TrainingCommandKind::SetSeVolume);
+    cmd.flags = 0u;
+    cmd.value = 65u;
+    CHECK(qtraining::validCommandPayload(cmd));
+    cmd.value = 101u;
+    CHECK(!qtraining::validCommandPayload(cmd));
+
+    CHECK(qgame::isBgmBaseBufferSlot(0));
+    CHECK(qgame::isBgmBaseBufferSlot(1));
+    CHECK(!qgame::isBgmBaseBufferSlot(-1));
+    CHECK(!qgame::isBgmBaseBufferSlot(2));
+    CHECK(!qgame::isBgmBaseBufferSlot(131));
+    CHECK(!qgame::isBgmBaseBufferSlot(255));
+    CHECK_EQ(qgame::baseBufferVolume(0, 25u, 80u), 25u);
+    CHECK_EQ(qgame::baseBufferVolume(1, 25u, 80u), 25u);
+    CHECK_EQ(qgame::baseBufferVolume(2, 25u, 80u), 80u);
+    CHECK_EQ(qgame::baseBufferVolume(131, 25u, 80u), 80u);
+
+    const std::string hooks = readWorkspaceSource("src/GameHooks.cpp");
+    const std::string sweep = sourceSlice(hooks, "void netAudioVolumeSweep(", "\n}");
+    CHECK(!sweep.empty());
+    CHECK(sweep.find("isBgmBaseBufferSlot") != std::string::npos);
+
+    const std::string setLive = sourceSlice(hooks, "void setAudioVolumesLive(", "\n}");
+    CHECK(!setLive.empty());
+    CHECK(setLive.find("g_bgmSuppressedAtZero") != std::string::npos);
+    CHECK(setLive.find("wr32(0x4A7494u, 255u)") != std::string::npos);
+    CHECK(setLive.find("callNativeBgmPreservingFpu") != std::string::npos);
+    CHECK(setLive.find("g_mode != RunMode::Netplay") != std::string::npos);
+    CHECK(setLive.find("g_mode != RunMode::Spectator") != std::string::npos);
+    CHECK(setLive.find("g_mode != RunMode::Replay") != std::string::npos);
 }

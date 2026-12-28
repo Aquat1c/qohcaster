@@ -116,6 +116,11 @@ void getModularNativeHudStatus(uint32_t* owner, uint32_t* globalMask,
 void setOfflineExtraInputConfig(uint32_t slot,
                                 const qinput::InputLaunchConfig& config);
 void setAudioVolumes(uint8_t musicVolume, uint8_t soundVolume);
+void getAudioVolumes(uint8_t& musicVolume, uint8_t& soundVolume);
+void setAudioVolumesLive(uint8_t musicVolume, uint8_t soundVolume,
+                         bool persist);
+void initLaunchAudioVolumes(bool haveIpc, uint8_t ipcMusicVolume,
+                            uint8_t ipcSoundVolume);
 void setInputLaunchConfig(const qinput::InputLaunchConfig& config,
                            bool spectator);
 void setReplayTakeoverInputConfig(

@@ -450,7 +450,7 @@ LadderCase ladderBaseline(const char* name) {
 QNP_TEST(TrainingAbiIsFixedPod) {
     QNP_CHECK(kTrainingApiVersion == 1);
     QNP_CHECK(sizeof(TrainingCommandV1) == 32);
-    QNP_CHECK(sizeof(TrainingStatusV1) == 1904);
+    QNP_CHECK(sizeof(TrainingStatusV1) == 1912);
     QNP_CHECK(kTrainingStatusV1BaseSize == 568);
     QNP_CHECK(kTrainingStatusV1CombatTier == 696);
     QNP_CHECK(kTrainingStatusV1FighterTier == 812);
@@ -475,9 +475,9 @@ QNP_TEST(TrainingAbiIsFixedPod) {
     QNP_CHECK(kTrainingStatusV1PlayerSwapTier == 1868u);
     QNP_CHECK(kTrainingStatusV1StatusMessageTier == 1888u);
     QNP_CHECK(sizeof(TrainingStatusV1)
-              == kTrainingStatusV1SceneHideTier);
+              == kTrainingStatusV1AudioVolumeTier);
     QNP_CHECK(kTrainingStatusV1WallTier < kTrainingStatusV1RecoveryDiagTier);
-    QNP_CHECK(kTrainingStatusV1TierCount == 24u);
+    QNP_CHECK(kTrainingStatusV1TierCount == 25u);
     QNP_CHECK(kTrainingStatusV1SizeTiers[0] == kTrainingStatusV1BaseSize);
     QNP_CHECK(kTrainingStatusV1SizeTiers[1] == kTrainingStatusV1CombatTier);
     QNP_CHECK(kTrainingStatusV1SizeTiers[2] == kTrainingStatusV1FighterTier);
@@ -954,6 +954,8 @@ QNP_TEST(TrainingCommandCoalescingIsExhaustivelyClassified) {
             case TrainingCommandKind::SetMacroAfterReset:
             case TrainingCommandKind::SetBackgroundMode:
             case TrainingCommandKind::SetSpriteHideMask:
+            case TrainingCommandKind::SetBgmVolume:
+            case TrainingCommandKind::SetSeVolume:
                 expected = true;
                 break;
             default:
@@ -1044,7 +1046,11 @@ QNP_TEST(TrainingAppendedCommandKindsAreNumberedAndValidated) {
     QNP_CHECK(static_cast<uint32_t>(
                   TrainingCommandKind::SetSpriteHideMask) == 50u);
     QNP_CHECK(static_cast<uint32_t>(
-                  TrainingCommandKind::Count) == 51u);
+                  TrainingCommandKind::SetBgmVolume) == 51u);
+    QNP_CHECK(static_cast<uint32_t>(
+                  TrainingCommandKind::SetSeVolume) == 52u);
+    QNP_CHECK(static_cast<uint32_t>(
+                  TrainingCommandKind::Count) == 53u);
     {
         TrainingCommandV1 c = command(1u, 1u,
                                       TrainingCommandKind::SetMacroAfterReset);
@@ -8738,8 +8744,8 @@ QNP_TEST(TrainingFighterTierWrapperStillReadsEveryFighterFieldFrom1072) {
                   kTrainingStatusV1SceneHideTier - 1u)
               == kTrainingStatusV1StatusMessageTier);
     QNP_CHECK(trainingStatusTierFor(
-                  kTrainingStatusV1SceneHideTier + 4096u)
-              == kTrainingStatusV1SceneHideTier);
+                  kTrainingStatusV1AudioVolumeTier + 4096u)
+              == kTrainingStatusV1AudioVolumeTier);
     for (uint32_t i = 0; i < kTrainingStatusV1TierCount; ++i) {
         QNP_CHECK(trainingStatusTierFor(kTrainingStatusV1SizeTiers[i])
                   == kTrainingStatusV1SizeTiers[i]);

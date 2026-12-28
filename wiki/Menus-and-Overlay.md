@@ -618,3 +618,5 @@ The page shows the edited fighter's current frame, composed from the character's
 | `PaletteAutoLoad` | custom palettes at character select | 1 |
 | `PaletteToggleKey` | virtual-key code | Tab |
 | `PaletteEditorHideKey` | override for the preview key | 0 |
+
+The View page also carries separate client-side `BGM volume` and `SE volume` controls (sliders in the classic menu, 5% steps from `Off` to `100%` in the native-style menu). Changes go through `QOH99_TRAINING_COMMAND_SET_BGM_VOLUME` / `QOH99_TRAINING_COMMAND_SET_SE_VOLUME` to DirectSound presentation only, never touching canonical state, and persist to `[Audio]` in `ddraw_wrapper.ini` (and `qoh99caster.ini` when present) so they apply in every mode.

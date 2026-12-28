@@ -5700,6 +5700,21 @@ static CommandAckResult trainingApplyCommand(
                 return CommandAckResult::RejectedUnavailable;
             g_trainingSpriteHideMask = command.value;
             return CommandAckResult::Applied;
+        case TrainingCommandKind::SetBgmVolume: {
+            uint8_t curBgm = 100u, curSe = 100u;
+            qoh99::getAudioVolumes(curBgm, curSe);
+            qoh99::setAudioVolumesLive(static_cast<uint8_t>(command.value),
+                                       curSe, true);
+            return CommandAckResult::Applied;
+        }
+        case TrainingCommandKind::SetSeVolume: {
+            uint8_t curBgm = 100u, curSe = 100u;
+            qoh99::getAudioVolumes(curBgm, curSe);
+            qoh99::setAudioVolumesLive(curBgm,
+                                       static_cast<uint8_t>(command.value),
+                                       true);
+            return CommandAckResult::Applied;
+        }
         case TrainingCommandKind::SetStateChangeLogEnabled:
             trainingStateLogSetEnabled(command.value != 0u);
             QLOG("[training] state-change log=%u open=%u failed=%u",
@@ -10255,6 +10270,12 @@ static void trainingPublishStatus() {
     status.backgroundHideAvailable = g_trainingSceneBgHideAvailable ? 1u : 0u;
     status.spriteHideMask = g_trainingSpriteHideMask;
     status.spriteHideAvailableMask = g_trainingSceneSpriteHideAvailableMask;
+    {
+        uint8_t curBgm = 100u, curSe = 100u;
+        qoh99::getAudioVolumes(curBgm, curSe);
+        status.bgmVolume = curBgm;
+        status.seVolume = curSe;
+    }
     trainingCopyText(status.disableText,
                      g_trainingDisableText);
     trainingCopyText(status.statusText,

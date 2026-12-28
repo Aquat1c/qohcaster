@@ -534,7 +534,9 @@ enum class TrainingCommandKind : uint32_t {
     BeginPreRecord = 48,
     SetBackgroundMode = 49,
     SetSpriteHideMask = 50,
-    Count = 51,
+    SetBgmVolume = 51,
+    SetSeVolume = 52,
+    Count = 53,
 };
 
 enum class TrainingMacroAfterReset : uint32_t {
@@ -1055,6 +1057,9 @@ struct TrainingStatusV1 {
     uint32_t backgroundHideAvailable = 0u;
     uint32_t spriteHideMask = 0u;
     uint32_t spriteHideAvailableMask = 0u;
+
+    uint32_t bgmVolume = 100u;
+    uint32_t seVolume = 100u;
 };
 
 constexpr uint32_t kTrainingStatusV1BaseSize = 568;
@@ -1063,7 +1068,8 @@ constexpr uint32_t kTrainingStatusV1BaseSize = 568;
 constexpr uint32_t kTrainingStatusV1SizeTiers[] = {
     568u, 696u, 812u, 1072u, 1080u, 1096u, 1104u,
     1300u, 1340u, 1404u, 1420u, 1624u, 1652u, 1664u, 1680u, 1688u, 1808u,
-    1820u, 1824u, 1852u, 1864u, 1868u, 1888u, sizeof(TrainingStatusV1)};
+    1820u, 1824u, 1852u, 1864u, 1868u, 1888u, 1904u,
+    sizeof(TrainingStatusV1)};
 
 constexpr uint32_t kTrainingStatusV1CombatTier = 696u;
 constexpr uint32_t kTrainingStatusV1FighterTier = 812u;
@@ -1088,8 +1094,9 @@ constexpr uint32_t kTrainingStatusV1ReducePolicyTier = 1852u;
 constexpr uint32_t kTrainingStatusV1GuardTimingTier = 1864u;
 constexpr uint32_t kTrainingStatusV1PlayerSwapTier = 1868u;
 constexpr uint32_t kTrainingStatusV1StatusMessageTier = 1888u;
+constexpr uint32_t kTrainingStatusV1SceneHideTier = 1904u;
 // newest tier only: freeze this to its number the moment another block is appended after it
-constexpr uint32_t kTrainingStatusV1SceneHideTier =
+constexpr uint32_t kTrainingStatusV1AudioVolumeTier =
     sizeof(TrainingStatusV1);
 
 constexpr uint32_t kTrainingStatusV1TierCount =
@@ -1151,6 +1158,8 @@ constexpr bool commandMayCoalesce(TrainingCommandKind kind) {
         case TrainingCommandKind::SetMacroAfterReset:
         case TrainingCommandKind::SetBackgroundMode:
         case TrainingCommandKind::SetSpriteHideMask:
+        case TrainingCommandKind::SetBgmVolume:
+        case TrainingCommandKind::SetSeVolume:
             return true;
         default:
             return false;
@@ -1337,6 +1346,11 @@ constexpr bool validCommandPayload(const TrainingCommandV1& command) {
         case TrainingCommandKind::SetSpriteHideMask:
             return command.slotOrSetting == 0u
                 && (command.value & ~kTrainingSpriteHideMaskAll) == 0u
+                && command.flags == 0u;
+        case TrainingCommandKind::SetBgmVolume:
+        case TrainingCommandKind::SetSeVolume:
+            return command.slotOrSetting == 0u
+                && command.value <= 100u
                 && command.flags == 0u;
         case TrainingCommandKind::ReturnToCharacterSelect:
             return command.slotOrSetting == 0u
@@ -1784,7 +1798,8 @@ static_assert(sizeof(TrainingStatusV1)
                      + 3u * sizeof(uint32_t)
                      + 1u * sizeof(uint32_t)
                      + 5u * sizeof(uint32_t)
-                     + 4u * sizeof(uint32_t),
+                     + 4u * sizeof(uint32_t)
+                     + 2u * sizeof(uint32_t),
               "training action-trigger status ABI changed");
 static_assert(offsetof(TrainingCommandV1, commandKind) == 16
                   && offsetof(TrainingCommandV1, flags) == 28,
@@ -1901,8 +1916,10 @@ static_assert(offsetof(TrainingStatusV1, combatToolsReadoutValid) == 1104
                          == kTrainingStatusV1GuardTimingTier
                   && offsetof(TrainingStatusV1, backgroundMode)
                          == kTrainingStatusV1StatusMessageTier
+                  && offsetof(TrainingStatusV1, bgmVolume)
+                         == kTrainingStatusV1SceneHideTier
                   && sizeof(TrainingStatusV1)
-                         == kTrainingStatusV1SceneHideTier,
+                         == kTrainingStatusV1AudioVolumeTier,
               "training status combat-tools-tier offsets changed");
 static_assert(kTrainingStatusV1CombatTier < kTrainingStatusV1FighterTier
                   && kTrainingStatusV1FighterTier

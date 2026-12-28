@@ -16,6 +16,7 @@
 #include "qoh99/SceneSystem.hpp"
 #include "qoh99/MatchSystem.hpp"
 #include "qoh99/GameplayRegionCatalog.hpp"
+#include "game/AudioVolumePolicy.h"
 #include "game/DPlayTransport.h"
 #include "game/DirectBoot.h"
 #include "game/PaletteBridge.h"
@@ -5309,6 +5310,100 @@ static bool g_audioV2Muted = false;
 
 static uint8_t g_musicVolume = 100;
 static uint8_t g_soundVolume = 100;
+static bool g_bgmSuppressedAtZero = false;
+static int g_bgmSuppressedFlags = 1;
+static bool g_audioHaveIpcLaunch = false;
+static uint8_t g_audioLaunchCasterMusic = 100;
+static uint8_t g_audioLaunchCasterSound = 100;
+
+void audioIniDirW(wchar_t* out, DWORD cap) {
+    if (out == nullptr || cap == 0) return;
+    out[0] = L'\0';
+    HMODULE self = nullptr;
+    if (!GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
+                | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            reinterpret_cast<LPCWSTR>(&audioIniDirW), &self)
+        || GetModuleFileNameW(self, out, cap) == 0) {
+        if (GetModuleFileNameW(nullptr, out, cap) == 0) {
+            out[0] = L'\0';
+            return;
+        }
+    }
+    wchar_t* slash = wcsrchr(out, L'\\');
+    if (slash == nullptr) slash = wcsrchr(out, L'/');
+    if (slash != nullptr) slash[1] = L'\0';
+    else out[0] = L'\0';
+}
+
+bool audioIniPathW(const wchar_t* fileName, wchar_t* out, DWORD cap) {
+    wchar_t dir[MAX_PATH] = {};
+    audioIniDirW(dir, MAX_PATH);
+    if (dir[0] == L'\0') return false;
+    const int n = swprintf_s(out, cap, L"%ls%ls", dir, fileName);
+    return n > 0 && static_cast<DWORD>(n) < cap;
+}
+
+qgame::StoredAudioVolumes readStoredAudioVolumes() {
+    qgame::StoredAudioVolumes stored{};
+    wchar_t path[MAX_PATH] = {};
+    if (!audioIniPathW(L"ddraw_wrapper.ini", path, MAX_PATH)) return stored;
+    const int bgm = GetPrivateProfileIntW(L"Audio", L"BgmVolume", -1, path);
+    const int se = GetPrivateProfileIntW(L"Audio", L"SeVolume", -1, path);
+    const int lcBgm =
+        GetPrivateProfileIntW(L"Audio", L"LastCasterBgmVolume", -1, path);
+    const int lcSe =
+        GetPrivateProfileIntW(L"Audio", L"LastCasterSeVolume", -1, path);
+    if (bgm >= 0 && bgm <= 100) {
+        stored.hasBgm = true;
+        stored.bgm = static_cast<uint8_t>(bgm);
+    }
+    if (se >= 0 && se <= 100) {
+        stored.hasSe = true;
+        stored.se = static_cast<uint8_t>(se);
+    }
+    if (lcBgm >= 0 && lcBgm <= 100) {
+        stored.hasLastCasterBgm = true;
+        stored.lastCasterBgm = static_cast<uint8_t>(lcBgm);
+    }
+    if (lcSe >= 0 && lcSe <= 100) {
+        stored.hasLastCasterSe = true;
+        stored.lastCasterSe = static_cast<uint8_t>(lcSe);
+    }
+    return stored;
+}
+
+void writeStoredAudioVolumes(uint8_t bgm, uint8_t se, bool hasCaster,
+                             uint8_t lastCasterBgm, uint8_t lastCasterSe) {
+    wchar_t wrapperIni[MAX_PATH] = {};
+    if (audioIniPathW(L"ddraw_wrapper.ini", wrapperIni, MAX_PATH)) {
+        wchar_t buf[16] = {};
+        swprintf_s(buf, L"%u", static_cast<unsigned>(bgm));
+        WritePrivateProfileStringW(L"Audio", L"BgmVolume", buf, wrapperIni);
+        swprintf_s(buf, L"%u", static_cast<unsigned>(se));
+        WritePrivateProfileStringW(L"Audio", L"SeVolume", buf, wrapperIni);
+        if (hasCaster) {
+            swprintf_s(buf, L"%u", static_cast<unsigned>(lastCasterBgm));
+            WritePrivateProfileStringW(L"Audio", L"LastCasterBgmVolume", buf,
+                                       wrapperIni);
+            swprintf_s(buf, L"%u", static_cast<unsigned>(lastCasterSe));
+            WritePrivateProfileStringW(L"Audio", L"LastCasterSeVolume", buf,
+                                       wrapperIni);
+        }
+    }
+    // mirror into qoh99caster.ini when present so the caster menu reflects in-game tweaks
+    wchar_t casterIni[MAX_PATH] = {};
+    if (audioIniPathW(L"qoh99caster.ini", casterIni, MAX_PATH)
+        && GetFileAttributesW(casterIni) != INVALID_FILE_ATTRIBUTES) {
+        wchar_t buf[16] = {};
+        swprintf_s(buf, L"%u", static_cast<unsigned>(bgm));
+        WritePrivateProfileStringW(L"qoh99caster", L"musicVolume", buf,
+                                   casterIni);
+        swprintf_s(buf, L"%u", static_cast<unsigned>(se));
+        WritePrivateProfileStringW(L"qoh99caster", L"soundVolume", buf,
+                                   casterIni);
+    }
+}
 constexpr uintptr_t kSfxBaseBufferTable = 0x4AAD14u;
 constexpr uintptr_t kSfxDuplicateTable = 0x4AAC0Cu;
 constexpr uintptr_t kBgmStreamBufferAlias = 0x4AAAECu;
@@ -5484,8 +5579,12 @@ void netAudioVolumeSweep() {
                  static_cast<unsigned long>(hr));
         }
     };
-    for (uint32_t i = 0; i < 256u; ++i)
-        reconcile(i, rd32(kSfxBaseBufferTable + i * 4u), soundMb, "sfx");
+    for (uint32_t i = 0; i < 256u; ++i) {
+        const bool isBgm = qgame::isBgmBaseBufferSlot(static_cast<int>(i));
+        reconcile(i, rd32(kSfxBaseBufferTable + i * 4u),
+                  isBgm ? musicMb : soundMb,
+                  isBgm ? "bgm-buf" : "sfx");
+    }
     for (uint32_t i = 0; i < 64u; ++i)
         reconcile(256u + i, rd32(kSfxDuplicateTable + i * 4u), soundMb, "dup");
     reconcile(320u, rd32(kBgmStreamBufferAlias), musicMb, "bgm");
@@ -5751,11 +5850,13 @@ int callNativeSoundLoadPreservingFpu(int sound, const char* path) {
     const int result = g_origSoundLoad(sound, path);
     const ULONGLONG elapsedMs = GetTickCount64() - started;
     fxRestoreFrom(before);
-    if (result != 0 && g_soundVolume < 100 && sound >= 0 && sound < 256) {
+    const uint8_t slotVolume =
+        qgame::baseBufferVolume(sound, g_musicVolume, g_soundVolume);
+    if (result != 0 && slotVolume < 100 && sound >= 0 && sound < 256) {
         long hr = 0;
         (void)bufferSetVolume(
             rd32(kSfxBaseBufferTable + static_cast<uint32_t>(sound) * 4u),
-            volumeToMillibels(g_soundVolume), hr);
+            volumeToMillibels(slotVolume), hr);
     }
     if (elapsedMs >= 25u) {
         QLOG("[audio-load] slow native load slot=%d elapsedMs=%llu path=%s",
@@ -5789,12 +5890,24 @@ int callNativeSoundDuplicatePlayPreservingFpu(
     return result;
 }
 int callNativeSoundDirectPlayPreservingFpu(int sound, int flags) {
-    if (!g_origSoundDirectPlay || g_soundVolume == 0) return 1;
-    if (g_soundVolume < 100 && sound >= 0 && sound < 256) {
+    if (!g_origSoundDirectPlay) return 1;
+    const bool isBgm = qgame::isBgmBaseBufferSlot(sound);
+    const uint8_t slotVolume =
+        qgame::baseBufferVolume(sound, g_musicVolume, g_soundVolume);
+    if (slotVolume == 0) {
+        if (!isBgm) return 1;
+        long hr = 0;
+        const uintptr_t buf =
+            rd32(kSfxBaseBufferTable + static_cast<uint32_t>(sound) * 4u);
+        // keep muted buffer-mode bgm handoffs playing silently so raising volume resumes mid-track
+        if (buf == 0
+            || bufferSetVolume(buf, -10000, hr) != VolumeApplyResult::Applied)
+            return 1;
+    } else if (slotVolume < 100 && sound >= 0 && sound < 256) {
         long hr = 0;
         (void)bufferSetVolume(
             rd32(kSfxBaseBufferTable + static_cast<uint32_t>(sound) * 4u),
-            volumeToMillibels(g_soundVolume), hr);
+            volumeToMillibels(slotVolume), hr);
     }
     alignas(16) uint8_t before[512];
     fxSaveTo(before);
@@ -5853,17 +5966,21 @@ int callNativeBgmPreservingFpu(int trackId, int flags) {
         (void)g_origBgmCommand(255, 0);
         fxRestoreFrom(before);
         wr32(0x4A7494u, static_cast<uint32_t>(trackId));
+        g_bgmSuppressedAtZero = true;
+        g_bgmSuppressedFlags = flags;
         return 1;
     }
+    g_bgmSuppressedAtZero = false;
     alignas(16) uint8_t before[512];
     fxSaveTo(before);
     const int result = g_origBgmCommand(trackId, flags);
     fxRestoreFrom(before);
     if (g_musicVolume < 100) {
+        const LONG musicMb = volumeToMillibels(g_musicVolume);
         long hr = 0;
-        (void)bufferSetVolume(
-            rd32(kBgmStreamBufferAlias),
-            volumeToMillibels(g_musicVolume), hr);
+        (void)bufferSetVolume(rd32(kBgmStreamBufferAlias), musicMb, hr);
+        (void)bufferSetVolume(rd32(kSfxBaseBufferTable + 0u), musicMb, hr);
+        (void)bufferSetVolume(rd32(kSfxBaseBufferTable + 4u), musicMb, hr);
         netAudioNoteBufferGenerationChanged();
     }
     return result;
@@ -22563,10 +22680,78 @@ void setSessionAuthority(bool isHost) {
 }
 
 void setAudioVolumes(uint8_t musicVolume, uint8_t soundVolume) {
-    g_musicVolume = musicVolume > 100 ? 100 : musicVolume;
-    g_soundVolume = soundVolume > 100 ? 100 : soundVolume;
+    g_musicVolume = qgame::clampAudioVolume(musicVolume);
+    g_soundVolume = qgame::clampAudioVolume(soundVolume);
     QLOG("[audio] playback volumes music=%u sound=%u (buffer-level, "
          "presentation only)", g_musicVolume, g_soundVolume);
+}
+
+void getAudioVolumes(uint8_t& musicVolume, uint8_t& soundVolume) {
+    musicVolume = g_musicVolume;
+    soundVolume = g_soundVolume;
+}
+
+void initLaunchAudioVolumes(bool haveIpc, uint8_t ipcMusicVolume,
+                            uint8_t ipcSoundVolume) {
+    g_audioHaveIpcLaunch = haveIpc;
+    g_audioLaunchCasterMusic = qgame::clampAudioVolume(ipcMusicVolume);
+    g_audioLaunchCasterSound = qgame::clampAudioVolume(ipcSoundVolume);
+    const qgame::StoredAudioVolumes stored = readStoredAudioVolumes();
+    const qgame::ResolvedAudioVolumes resolved =
+        qgame::resolveLaunchAudioVolumes(
+            haveIpc, g_audioLaunchCasterMusic, g_audioLaunchCasterSound,
+            stored);
+    setAudioVolumes(resolved.bgm, resolved.se);
+    if (resolved.updateStore) {
+        writeStoredAudioVolumes(resolved.bgm, resolved.se, haveIpc,
+                                resolved.nextLastCasterBgm,
+                                resolved.nextLastCasterSe);
+    }
+    QLOG("[audio] launch volume resolved haveIpc=%d ipc=[%u,%u] "
+         "stored=[%d:%u,%d:%u] lastCaster=[%d:%u,%d:%u] -> effective=[%u,%u] "
+         "updatedStore=%d",
+         haveIpc ? 1 : 0,
+         static_cast<unsigned>(g_audioLaunchCasterMusic),
+         static_cast<unsigned>(g_audioLaunchCasterSound),
+         stored.hasBgm ? 1 : 0, static_cast<unsigned>(stored.bgm),
+         stored.hasSe ? 1 : 0, static_cast<unsigned>(stored.se),
+         stored.hasLastCasterBgm ? 1 : 0,
+         static_cast<unsigned>(stored.lastCasterBgm),
+         stored.hasLastCasterSe ? 1 : 0,
+         static_cast<unsigned>(stored.lastCasterSe),
+         static_cast<unsigned>(resolved.bgm),
+         static_cast<unsigned>(resolved.se),
+         resolved.updateStore ? 1 : 0);
+}
+
+void setAudioVolumesLive(uint8_t musicVolume, uint8_t soundVolume,
+                         bool persist) {
+    const uint8_t prevMusic = g_musicVolume;
+    const uint8_t nextMusic = qgame::clampAudioVolume(musicVolume);
+    const uint8_t nextSound = qgame::clampAudioVolume(soundVolume);
+    g_musicVolume = nextMusic;
+    g_soundVolume = nextSound;
+    // unmuting offline starts the suppressed track directly; never touch online/replay BGM streams
+    if (prevMusic == 0u && nextMusic > 0u
+        && g_bgmSuppressedAtZero
+        && g_mode != RunMode::Netplay
+        && g_mode != RunMode::Spectator
+        && g_mode != RunMode::Replay) {
+        const uint32_t trackId = rd32(0x4A7494u);
+        const int flags = g_bgmSuppressedFlags;
+        g_bgmSuppressedAtZero = false;
+        if (trackId <= 254u) {
+            // sub_46FBC0 skips loading the wav when dword_4A7494 already equals trackId
+            wr32(0x4A7494u, 255u);
+            (void)callNativeBgmPreservingFpu(static_cast<int>(trackId), flags);
+        }
+    }
+    netAudioVolumeSweep();
+    if (persist) {
+        writeStoredAudioVolumes(nextMusic, nextSound, g_audioHaveIpcLaunch,
+                                g_audioLaunchCasterMusic,
+                                g_audioLaunchCasterSound);
+    }
 }
 
 void setOfflineExtraInputConfig(uint32_t slot,

@@ -200,6 +200,8 @@ typedef BOOL (__stdcall *EfzDx9OverlayProvider)(
     (QOH99_TRAINING_STATUS_V1_PLAYER_SWAP_TIER + (5u * sizeof(DWORD)))
 #define QOH99_TRAINING_STATUS_V1_SCENE_HIDE_TIER \
     (QOH99_TRAINING_STATUS_V1_STATUS_MESSAGE_TIER + (4u * sizeof(DWORD)))
+#define QOH99_TRAINING_STATUS_V1_AUDIO_VOLUME_TIER \
+    (QOH99_TRAINING_STATUS_V1_SCENE_HIDE_TIER + (2u * sizeof(DWORD)))
 #define QOH99_TRAINING_SLOT_COUNT 8u
 #define QOH99_TRAINING_MACRO_FRAME_CAPACITY 3600u
 #define QOH99_TRAINING_COMMAND_QUEUE_CAPACITY 64u
@@ -582,7 +584,9 @@ enum Qoh99TrainingCommandKindV1 {
     QOH99_TRAINING_COMMAND_BEGIN_PRE_RECORD = 48,
     QOH99_TRAINING_COMMAND_SET_BACKGROUND_MODE = 49,
     QOH99_TRAINING_COMMAND_SET_SPRITE_HIDE_MASK = 50,
-    QOH99_TRAINING_COMMAND_COUNT = 51
+    QOH99_TRAINING_COMMAND_SET_BGM_VOLUME = 51,
+    QOH99_TRAINING_COMMAND_SET_SE_VOLUME = 52,
+    QOH99_TRAINING_COMMAND_COUNT = 53
 };
 
 enum Qoh99TrainingBackgroundModeV1 {
@@ -1094,6 +1098,9 @@ typedef struct Qoh99TrainingStatusV1 {
     DWORD backgroundHideAvailable;
     DWORD spriteHideMask;
     DWORD spriteHideAvailableMask;
+
+    DWORD bgmVolume;
+    DWORD seVolume;
 } Qoh99TrainingStatusV1;
 
 typedef struct Qoh99TrainingCommandV1 {
@@ -1135,7 +1142,8 @@ static_assert(sizeof(Qoh99TrainingStatusV1)
                      + 3u * sizeof(DWORD)
                      + 1u * sizeof(DWORD)
                      + 5u * sizeof(DWORD)
-                     + 4u * sizeof(DWORD),
+                     + 4u * sizeof(DWORD)
+                     + 2u * sizeof(DWORD),
                "TrainingStatusV1 must mirror qtraining::TrainingStatusV1");
 static_assert(sizeof(Qoh99TrainingStatusV1) % sizeof(DWORD) == 0,
               "TrainingStatusV1 must stay word-copyable by the publisher");
@@ -1322,8 +1330,12 @@ static_assert(offsetof(Qoh99TrainingStatusV1, backgroundMode)
                   == QOH99_TRAINING_STATUS_V1_STATUS_MESSAGE_TIER,
               "TrainingStatusV1 scene-hide tier must append after the "
               "frozen status-message tier");
-static_assert(sizeof(Qoh99TrainingStatusV1)
+static_assert(offsetof(Qoh99TrainingStatusV1, bgmVolume)
                   == QOH99_TRAINING_STATUS_V1_SCENE_HIDE_TIER,
+              "TrainingStatusV1 audio-volume tier must append after the "
+              "frozen scene-hide tier");
+static_assert(sizeof(Qoh99TrainingStatusV1)
+                  == QOH99_TRAINING_STATUS_V1_AUDIO_VOLUME_TIER,
                "the newest named tier must be this build's whole struct");
 static_assert(QOH99_TRAINING_STATUS_V1_BASE_SIZE
                       < QOH99_TRAINING_STATUS_V1_COMBAT_TIER

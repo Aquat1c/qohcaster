@@ -564,7 +564,7 @@ static DWORD WINAPI initThread(LPVOID) {
         }
         qoh99::setInputLaunchConfig(cfg.inputConfig, false);
         qoh99::setModeControls(cfg.modeControls);
-        qoh99::setAudioVolumes(cfg.musicVolume, cfg.soundVolume);
+        qoh99::initLaunchAudioVolumes(true, cfg.musicVolume, cfg.soundVolume);
         qoh99::setSessionAuthority(cfg.isHost != 0);
         armNetplay(cfg.localPlayer, cfg.delay, cfg.rollback,
                    cfg.remoteDelay, cfg.remoteRollback,
@@ -603,7 +603,7 @@ static DWORD WINAPI initThread(LPVOID) {
         }
         qoh99::setInputLaunchConfig(cfg.inputConfig, true);
         qoh99::setModeControls(cfg.modeControls);
-        qoh99::setAudioVolumes(cfg.musicVolume, cfg.soundVolume);
+        qoh99::initLaunchAudioVolumes(true, cfg.musicVolume, cfg.soundVolume);
         armSpectator();
         if (!installHooks(RunMode::Spectator)) {
             QLOG("[init] mandatory spectator hook installation FAILED");
@@ -619,7 +619,7 @@ static DWORD WINAPI initThread(LPVOID) {
         QLOG("  run mode = replay (caster-validated file playback; no socket, "
              "no player identity; takeover input dormant)");
         QLOG("============================================================");
-        qoh99::setAudioVolumes(cfg.musicVolume, cfg.soundVolume);
+        qoh99::initLaunchAudioVolumes(true, cfg.musicVolume, cfg.soundVolume);
         qoh99::setReplayTakeoverInputConfig(cfg.inputConfig);
         qoh99::armReplay(cfg.replayManifestDigest, cfg.replaySpeedPermille,
                          cfg.replayMatchOrdinal);
@@ -662,7 +662,7 @@ static DWORD WINAPI initThread(LPVOID) {
     if (haveIpc) {
         qoh99::setInputLaunchConfig(cfg.inputConfig, false);
         qoh99::setModeControls(cfg.modeControls);
-        qoh99::setAudioVolumes(cfg.musicVolume, cfg.soundVolume);
+        qoh99::initLaunchAudioVolumes(true, cfg.musicVolume, cfg.soundVolume);
         qinput::sdlPreloadRuntime();
         if (qipc::hashOfflineExtras(cfg) != cfg.offlineExtrasHash) {
             QLOG("[init] offline extra input payload hash mismatch - "
@@ -681,6 +681,8 @@ static DWORD WINAPI initThread(LPVOID) {
                     slot, cfg.offlineExtraConfigs[slot]);
             }
         }
+    } else {
+        qoh99::initLaunchAudioVolumes(false, 100u, 100u);
     }
     RunMode mode = haveIpc ? wireModeToRunMode(cfg.mode) : readModeFromEnv();
     const bool suspendedByLauncher = launcherCreatedReadyEvent();

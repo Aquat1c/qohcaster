@@ -1411,6 +1411,11 @@ bool TrainingHasSceneHideStatus(const Qoh99TrainingStatusV1 &status)
     return status.structSize >= QOH99_TRAINING_STATUS_V1_SCENE_HIDE_TIER;
 }
 
+bool TrainingHasAudioVolumeStatus(const Qoh99TrainingStatusV1 &status)
+{
+    return status.structSize >= QOH99_TRAINING_STATUS_V1_AUDIO_VOLUME_TIER;
+}
+
 bool TrainingHasFrameTraceStatus(const Qoh99TrainingStatusV1 &status)
 {
     return status.structSize >= QOH99_TRAINING_STATUS_V1_FRAME_TRACE_TIER;
@@ -9667,6 +9672,36 @@ void DrawTrainingSceneVisibilityControls(const Qoh99TrainingStatusV1 &status)
     }
 }
 
+void DrawTrainingAudioControls(const Qoh99TrainingStatusV1 &status)
+{
+    if (!TrainingHasAudioVolumeStatus(status)) return;
+    ImGui::SeparatorText(qi18n::tr("Audio"));
+
+    int bgm = static_cast<int>(
+        status.bgmVolume <= 100u ? status.bgmVolume : 100u);
+    if (ImGui::SliderInt("BGM volume##training_bgm_vol", &bgm, 0, 100,
+                         bgm == 0 ? "Off" : "%d%%"))
+    {
+        EnqueueTrainingCommand(
+            status, QOH99_TRAINING_COMMAND_SET_BGM_VOLUME, 0,
+            static_cast<DWORD>(bgm));
+    }
+
+    int se = static_cast<int>(
+        status.seVolume <= 100u ? status.seVolume : 100u);
+    if (ImGui::SliderInt("SE volume##training_se_vol", &se, 0, 100,
+                         se == 0 ? "Off" : "%d%%"))
+    {
+        EnqueueTrainingCommand(
+            status, QOH99_TRAINING_COMMAND_SET_SE_VOLUME, 0,
+            static_cast<DWORD>(se));
+    }
+
+    ImGui::TextDisabled(
+        "Client-side only; saved across all modes without affecting netplay "
+        "sync.");
+}
+
 void DrawInputViewerSettings()
 {
     ImGui::SeparatorText(qi18n::tr("Input viewer"));
@@ -9923,6 +9958,8 @@ void DrawViewTab(
                     "are held back while training is running.");
                 ImGui::Spacing();
                 DrawTrainingSceneVisibilityControls(status);
+                ImGui::Spacing();
+                DrawTrainingAudioControls(status);
             }
 
             /* the settings block draws its own separator: do not add one here */
@@ -13461,13 +13498,15 @@ constexpr DWORD kNativeGuardTimingWindowRowTag = 0xF05Bu;
 constexpr DWORD kNativeFramebarRowTag = 0xF05Cu;
 constexpr DWORD kNativeSceneBgRowTag = 0xF060u;
 constexpr DWORD kNativeSceneSpriteMaskRowTag = 0xF061u;
+constexpr DWORD kNativeAudioBgmVolumeRowTag = 0xF062u;
+constexpr DWORD kNativeAudioSeVolumeRowTag = 0xF063u;
 constexpr DWORD kNativeSetValueRowTag = 0xF00Bu;
 constexpr DWORD kNativeMeterChargeSideRowTag = 0xF00Eu;
 constexpr DWORD kNativeMeterChargeRateRowTag = 0xF00Fu;
 /* 0xf020, not 0xf010: that base is the trigger-open range and this handler runs first */
 constexpr DWORD kNativeRecoveryTimingRowTag = 0xF020u;
 constexpr DWORD kNativeTriggerSlotRowTag = 0xF100u;
-static_assert(kNativeSceneSpriteMaskRowTag < kNativeTriggerSlotRowTag,
+static_assert(kNativeAudioSeVolumeRowTag < kNativeTriggerSlotRowTag,
               "native scene tags overlap trigger slots");
 constexpr DWORD kNativeTriggerDelayRowTag = 0xF200u;
 constexpr DWORD kNativeTriggerChanceRowTag = 0xF300u;
@@ -14457,6 +14496,31 @@ void NativeMenuBuildView(const Qoh99TrainingStatusV1 &status,
     }
 
     out.spacer();
+    out.heading("AUDIO");
+    {
+        const bool audioReady = TrainingHasAudioVolumeStatus(status);
+        static const char *const kAudioVolNames[21] = {
+            "Off", "5%", "10%", "15%", "20%", "25%", "30%",
+            "35%", "40%", "45%", "50%", "55%", "60%", "65%",
+            "70%", "75%", "80%", "85%", "90%", "95%", "100%",
+        };
+        const int bgmCur = static_cast<int>(
+            status.bgmVolume <= 100u ? status.bgmVolume : 100u);
+        const int seCur = static_cast<int>(
+            status.seVolume <= 100u ? status.seVolume : 100u);
+        const int bgmIdx = (bgmCur + 2) / 5;
+        const int seIdx = (seCur + 2) / 5;
+        out.choice("BGM volume", bgmIdx, kAudioVolNames, 21, audioReady,
+                   QOH99_TRAINING_COMMAND_NONE, kNativeAudioBgmVolumeRowTag,
+                   "Music volume (0-100%, client-side only; saved across "
+                   "all modes).");
+        out.choice("SE volume", seIdx, kAudioVolNames, 21, audioReady,
+                   QOH99_TRAINING_COMMAND_NONE, kNativeAudioSeVolumeRowTag,
+                   "Sound effects volume (0-100%, client-side only; saved "
+                   "across all modes).");
+    }
+
+    out.spacer();
     out.heading("GAME HUD");
     const bool hudReady = TrainingHasNativeHudStatus(status)
         && status.nativeHudOwner != 0u;
@@ -14913,6 +14977,30 @@ void NativeMenuCommitRow(const Qoh99TrainingStatusV1 &status, NativeRow &row,
             : (status.spriteHideMask | bit);
         EnqueueTrainingCommand(
             status, QOH99_TRAINING_COMMAND_SET_SPRITE_HIDE_MASK, 0, next);
+        return;
+    }
+    if (row.slot == kNativeAudioBgmVolumeRowTag
+        || row.slot == kNativeAudioSeVolumeRowTag)
+    {
+        const bool isBgm = row.slot == kNativeAudioBgmVolumeRowTag;
+        const DWORD rawCur = isBgm ? status.bgmVolume : status.seVolume;
+        const int cur = static_cast<int>(rawCur <= 100u ? rawCur : 100u);
+        int idx = (cur + 2) / 5;
+        if (delta == 0)
+        {
+            idx = (idx + 1) % 21;
+        }
+        else
+        {
+            idx += delta;
+            if (idx < 0) idx = 0;
+            if (idx > 20) idx = 20;
+        }
+        EnqueueTrainingCommand(
+            status,
+            isBgm ? QOH99_TRAINING_COMMAND_SET_BGM_VOLUME
+                  : QOH99_TRAINING_COMMAND_SET_SE_VOLUME,
+            0, static_cast<DWORD>(idx * 5));
         return;
     }
     if (row.slot == kNativeMenuBackRowTag)
