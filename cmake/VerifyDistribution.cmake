@@ -59,6 +59,15 @@ endif()
 if(SDL3_SOURCE)
     list(APPEND expected_files "SDL3.dll")
 endif()
+if(EOS_DLL_SOURCE)
+    list(APPEND expected_files "EOSSDK-Win32-Shipping.dll")
+endif()
+if(EOS_VCRUNTIME_SOURCE)
+    list(APPEND expected_files "vcruntime140.dll")
+endif()
+if(EOS_MSVCP_SOURCE)
+    list(APPEND expected_files "msvcp140.dll")
+endif()
 list(SORT expected_files)
 
 set(expected_pe_runtimes
@@ -67,6 +76,15 @@ set(expected_pe_runtimes
     "qoh99caster.exe")
 if(SDL3_SOURCE)
     list(APPEND expected_pe_runtimes "SDL3.dll")
+endif()
+if(EOS_DLL_SOURCE)
+    list(APPEND expected_pe_runtimes "EOSSDK-Win32-Shipping.dll")
+endif()
+if(EOS_VCRUNTIME_SOURCE)
+    list(APPEND expected_pe_runtimes "vcruntime140.dll")
+endif()
+if(EOS_MSVCP_SOURCE)
+    list(APPEND expected_pe_runtimes "msvcp140.dll")
 endif()
 
 set(expected_shell_scripts
@@ -478,6 +496,24 @@ if(NOT caster_contract STREQUAL netplay_contract)
         "The staged caster and netplay DLL are from different builds.\n"
         "caster: ${caster_contract}\n"
         "dll   : ${netplay_contract}")
+endif()
+if(EOS_DLL_SOURCE)
+    require_identical_binary("EOSSDK-Win32-Shipping.dll" "${EOS_DLL_SOURCE}")
+    if(EOS_DLL_EXPECTED_SHA256)
+        file(SHA256 "${DIST_DIR}/EOSSDK-Win32-Shipping.dll" staged_eos_sha256)
+        if(NOT staged_eos_sha256 STREQUAL EOS_DLL_EXPECTED_SHA256)
+            message(FATAL_ERROR
+                "shipped EOSSDK-Win32-Shipping.dll is not the pinned artifact "
+                "(expected=${EOS_DLL_EXPECTED_SHA256} "
+                "staged=${staged_eos_sha256})")
+        endif()
+    endif()
+endif()
+if(EOS_VCRUNTIME_SOURCE)
+    require_identical_binary("vcruntime140.dll" "${EOS_VCRUNTIME_SOURCE}")
+endif()
+if(EOS_MSVCP_SOURCE)
+    require_identical_binary("msvcp140.dll" "${EOS_MSVCP_SOURCE}")
 endif()
 
 foreach(script IN LISTS expected_shell_scripts)

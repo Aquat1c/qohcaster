@@ -125,6 +125,7 @@ HUD に現在の遅延とロールバックが表示されます。どちらも�
 | `stun.l.google.com:19302`、`stun1.l.google.com:19302`、`stun.cloudflare.com:3478`、`stun.nextcloud.com:3478` | 公開エンドポイント検出時 | 外部 IPv4 アドレスを調べる STUN フォールバック。 |
 | `https://api.ipify.org/`、次に `https://ipv4.icanhazip.com/` | キャスターの起動ごと | グローバルIPを検出して表示・コピーできるようにします。`QOH99_PUBLIC_IP_OVERRIDE` で変更できます。 |
 | 自分のルーターのみ: PCP / NAT-PMP（ポート 5351）、UPnP-IGD（SSDP `239.255.255.250:1900`、その後 HTTP） | ホスト中 | ホスト用ポートと観戦用ポートの開放 |
+| Epic Online Services（EOS）P2P / リレー（`EOSSDK-Win32-Shipping.dll` 同梱ビルドのみ） | 直接 UDP とホールパンチの両方が失敗したとき | 対戦と観戦の自動 P2P / リレーフォールバック。アカウントや設定は不要です。 |
 
 **ファイアウォール。** `qoh99caster.exe` の UDP を許可してください。通常の対戦に TCP の待ち受けや制御チャンネルはありません。送信 TCP を使うのは、UPnP、グローバルIPの検出、自分で動かす任意のリレーだけです。
 

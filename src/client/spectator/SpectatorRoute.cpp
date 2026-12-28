@@ -1717,7 +1717,15 @@ bool knockForControl(const SpectateTarget& target, const qnet::Endpoint& host,
 
 class SystemRouteIo final : public RouteIo {
 public:
-    SystemRouteIo() { qnet::netInit(); }
+    explicit SystemRouteIo(const EosSpectatorTunnel* eosTunnel = nullptr) {
+        qnet::netInit();
+        if (eosTunnel != nullptr && eosTunnel->controlLink != nullptr
+            && eosTunnel->viewerSocket != nullptr
+            && eosTunnel->bridgeEndpoint.valid()) {
+            _eosTunnel = *eosTunnel;
+            _hasEosTunnel = true;
+        }
+    }
     ~SystemRouteIo() override { relayRelease(); }
 
     uint64_t nowMs() override { return qnet::nowUs() / 1000ull; }
@@ -1744,6 +1752,14 @@ public:
     }
 
     bool openViewerSocket(uint16_t& boundPort, std::string& error) override {
+        if (_hasEosTunnel) {
+            if (!_eosTunnel.viewerSocket->isOpen()) {
+                error = "EOS spectator loopback socket is closed";
+                return false;
+            }
+            boundPort = _eosTunnel.viewerSocket->boundPort();
+            return true;
+        }
         if (_udp.isOpen()) {
             boundPort = _udp.boundPort();
             return true;
@@ -1758,9 +1774,13 @@ public:
         return true;
     }
 
-    void closeViewerSocket() override { _udp.close(); }
+    void closeViewerSocket() override {
+        if (_hasEosTunnel) return;
+        _udp.close();
+    }
 
     uintptr_t detachViewerSocket() override {
+        if (_hasEosTunnel) return ~uintptr_t(0);
         // release ownership explicitly: UdpSock closes on destruction and would close the socket the caller adopted
         const SOCKET raw = _udp.raw();
         if (raw == INVALID_SOCKET) return ~uintptr_t(0);
@@ -1781,6 +1801,11 @@ public:
     bool sendTo(const RouteEndpoint& to,
                 const uint8_t* bytes,
                 size_t length) override {
+        if (_hasEosTunnel) {
+            if (!_eosTunnel.viewerSocket->isOpen() || length == 1) return true;
+            return _eosTunnel.viewerSocket->sendTo(
+                toQnet(_eosTunnel.bridgeEndpoint), bytes, length);
+        }
         if (!_udp.isOpen() || !to.valid()) return false;
         const qnet::Endpoint endpoint = toQnet(to);
         if (_relayHeld && endpoint == _relayEndpoint) {
@@ -1796,6 +1821,14 @@ public:
     }
 
     int recvFrom(uint8_t* buffer, size_t capacity, RouteEndpoint& from) override {
+        if (_hasEosTunnel) {
+            if (!_eosTunnel.viewerSocket->isOpen()) return -1;
+            qnet::Endpoint source{};
+            const int received = _eosTunnel.viewerSocket->recvFrom(
+                buffer, capacity, source);
+            if (received > 0) from = _eosTunnel.bridgeEndpoint;
+            return received;
+        }
         if (!_udp.isOpen()) return -1;
         refreshRelayRegistration();
         uint8_t wire[kRecvBuffer]{};
@@ -1855,6 +1888,8 @@ private:
     qnet::Endpoint _relayEndpoint{};
     uint64_t _relayViewerId = 0;
     qnetplay::spectator::RelayViewerAdapter _relayAdapter;
+    EosSpectatorTunnel _eosTunnel{};
+    bool _hasEosTunnel = false;
 };
 
 void SystemRouteIo::controlExchange(const SpectateTarget& target,
@@ -1910,99 +1945,113 @@ void SystemRouteIo::controlExchange(const SpectateTarget& target,
     }
 
     qnet::UdpSock controlSocket;
-    if (!controlSocket.open(0)) {
-        out.outcome = ControlOutcome::Error;
-        out.error = "could not open a socket to reach the host";
-        QLOG("[spectator-route] stage=control-socket result=failed error=%d",
-             controlSocket.lastError());
-        return;
-    }
-    qnet::Endpoint advertised{};
-    {
-        RouteEndpoint resolved{};
-        std::string resolveError;
-        if (!resolveHost(target.hostText, target.hostPort, resolved,
-                         resolveError)) {
-            out.outcome = ControlOutcome::Unreachable;
-            out.error = resolveError.empty()
-                ? ("could not resolve " + target.hostText) : resolveError;
-            QLOG("[spectator-route] stage=control-resolve result=failed "
-                 "reason='%s'", out.error.c_str());
-            return;
-        }
-        advertised.sa.sin_family = AF_INET;
-        advertised.sa.sin_addr.s_addr = resolved.ipv4BE;
-        advertised.sa.sin_port = htons(resolved.port);
-    }
-
-    RouteEndpoint punchRoute{};
-    const bool punchReady =
-        punchRelayEndpointForTarget(target, punchRoute);
-    const qnet::Endpoint punchRelay = toQnet(punchRoute);
-
     qnet::UdpControlLink dialled;
     qnet::TcpConn doorConn;
     qnet::TcpControlLink throughDoor(doorConn);
-    qnet::ControlLink& control = target.controlViaRelay
-        ? static_cast<qnet::ControlLink&>(throughDoor) : dialled;
-    std::string dialError;
-    qnet::ControlDialStatus lastDialStatus{};
-    const auto dialTick = [&](const qnet::ControlDialStatus& status) {
-        lastDialStatus = status;
-        return true;
-    };
-    if (target.controlViaRelay) {
-        if (!knockForControl(target, advertised, doorConn, dialError)) {
+    if (_hasEosTunnel) {
+        if (_eosTunnel.beginControlExchange && !_eosTunnel.beginControlExchange()) {
             out.outcome = ControlOutcome::Unreachable;
-            out.error = "could not reach " + target.hostText + ":"
-                      + std::to_string(target.hostPort) + " - " + dialError;
+            out.error = "EOS spectator control connection closed";
+            QLOG("[spectator-route] stage=eos-control result=closed");
             return;
         }
-    } else if (!qnet::dialControlLink(controlSocket, advertised,
-                                      punchReady ? &punchRelay : nullptr,
-                                      8000, dialled, dialTick, dialError)) {
-        qnet::Endpoint lastMapping{};
-        lastMapping.sa.sin_addr.s_addr =
-            lastDialStatus.lastMappingIpv4NetworkOrder;
-        lastMapping.sa.sin_port = htons(lastDialStatus.lastMappingNatPort);
-        const std::string lastMappingText =
-            lastDialStatus.lastMappingIpv4NetworkOrder != 0
-                && lastDialStatus.lastMappingNatPort != 0
-            ? lastMapping.str() : std::string("none");
-        QLOG("[spectator-route] stage=control-dial result=failed target=%s "
-             "punch=%d peerMapping=%d mappingRx=%u mappingReject=%u "
-             "targetMismatch=%u externalAlias=%u sameIpAlternate=%u "
-             "lastMapping=%s "
-             "lastInternal=%u hellos=%u acks=%u foreign=%u rejected=%u "
-             "reason='%s'",
-             advertised.str().c_str(), punchReady ? 1 : 0,
-             lastDialStatus.peerMappingKnown ? 1 : 0,
-             lastDialStatus.mappingsReceived,
-             lastDialStatus.mappingsRejected,
-             lastDialStatus.mappingTargetMismatches,
-             lastDialStatus.mappingExternalPortAliases,
-             lastDialStatus.mappingSameIpAlternates,
-             lastMappingText.c_str(),
-             static_cast<unsigned>(
-                 lastDialStatus.lastMappingInternalPort),
-             dialled.stats().hellosSent, dialled.stats().helloAcksReceived,
-             dialled.stats().foreignDatagrams, dialled.stats().rejected,
-             dialError.c_str());
-        if (acceptCopiedAddressFallback("control-dial")) return;
-        out.outcome = ControlOutcome::Unreachable;
-        out.error = "could not reach " + target.hostText + ":"
-                  + std::to_string(target.hostPort)
-                  + (dialError.empty() ? "" : " - " + dialError);
-        return;
+        QLOG("[spectator-route] stage=eos-control result=ok bridgePort=%u",
+             static_cast<unsigned>(_eosTunnel.bridgeEndpoint.port));
+    } else {
+        if (!controlSocket.open(0)) {
+            out.outcome = ControlOutcome::Error;
+            out.error = "could not open a socket to reach the host";
+            QLOG("[spectator-route] stage=control-socket result=failed error=%d",
+                 controlSocket.lastError());
+            return;
+        }
+        qnet::Endpoint advertised{};
+        {
+            RouteEndpoint resolved{};
+            std::string resolveError;
+            if (!resolveHost(target.hostText, target.hostPort, resolved,
+                             resolveError)) {
+                out.outcome = ControlOutcome::Unreachable;
+                out.error = resolveError.empty()
+                    ? ("could not resolve " + target.hostText) : resolveError;
+                QLOG("[spectator-route] stage=control-resolve result=failed "
+                     "reason='%s'", out.error.c_str());
+                return;
+            }
+            advertised.sa.sin_family = AF_INET;
+            advertised.sa.sin_addr.s_addr = resolved.ipv4BE;
+            advertised.sa.sin_port = htons(resolved.port);
+        }
+
+        RouteEndpoint punchRoute{};
+        const bool punchReady =
+            punchRelayEndpointForTarget(target, punchRoute);
+        const qnet::Endpoint punchRelay = toQnet(punchRoute);
+
+        std::string dialError;
+        qnet::ControlDialStatus lastDialStatus{};
+        const auto dialTick = [&](const qnet::ControlDialStatus& status) {
+            lastDialStatus = status;
+            return true;
+        };
+        if (target.controlViaRelay) {
+            if (!knockForControl(target, advertised, doorConn, dialError)) {
+                out.outcome = ControlOutcome::Unreachable;
+                out.error = "could not reach " + target.hostText + ":"
+                          + std::to_string(target.hostPort) + " - " + dialError;
+                return;
+            }
+        } else if (!qnet::dialControlLink(controlSocket, advertised,
+                                          punchReady ? &punchRelay : nullptr,
+                                          8000, dialled, dialTick, dialError)) {
+            qnet::Endpoint lastMapping{};
+            lastMapping.sa.sin_addr.s_addr =
+                lastDialStatus.lastMappingIpv4NetworkOrder;
+            lastMapping.sa.sin_port = htons(lastDialStatus.lastMappingNatPort);
+            const std::string lastMappingText =
+                lastDialStatus.lastMappingIpv4NetworkOrder != 0
+                    && lastDialStatus.lastMappingNatPort != 0
+                ? lastMapping.str() : std::string("none");
+            QLOG("[spectator-route] stage=control-dial result=failed target=%s "
+                 "punch=%d peerMapping=%d mappingRx=%u mappingReject=%u "
+                 "targetMismatch=%u externalAlias=%u sameIpAlternate=%u "
+                 "lastMapping=%s "
+                 "lastInternal=%u hellos=%u acks=%u foreign=%u rejected=%u "
+                 "reason='%s'",
+                 advertised.str().c_str(), punchReady ? 1 : 0,
+                 lastDialStatus.peerMappingKnown ? 1 : 0,
+                 lastDialStatus.mappingsReceived,
+                 lastDialStatus.mappingsRejected,
+                 lastDialStatus.mappingTargetMismatches,
+                 lastDialStatus.mappingExternalPortAliases,
+                 lastDialStatus.mappingSameIpAlternates,
+                 lastMappingText.c_str(),
+                 static_cast<unsigned>(
+                     lastDialStatus.lastMappingInternalPort),
+                 dialled.stats().hellosSent, dialled.stats().helloAcksReceived,
+                 dialled.stats().foreignDatagrams, dialled.stats().rejected,
+                 dialError.c_str());
+            if (acceptCopiedAddressFallback("control-dial")) return;
+            out.outcome = ControlOutcome::Unreachable;
+            out.error = "could not reach " + target.hostText + ":"
+                      + std::to_string(target.hostPort)
+                      + (dialError.empty() ? "" : " - " + dialError);
+            return;
+        }
+        if (!target.controlViaRelay) {
+            QLOG("[spectator-route] stage=control-dial result=ok peer=%s "
+                 "peerMapping=%d hellos=%u acks=%u foreign=%u rejected=%u",
+                 dialled.peer().str().c_str(),
+                 lastDialStatus.peerMappingKnown ? 1 : 0,
+                 dialled.stats().hellosSent, dialled.stats().helloAcksReceived,
+                 dialled.stats().foreignDatagrams, dialled.stats().rejected);
+        }
     }
-    if (!target.controlViaRelay) {
-        QLOG("[spectator-route] stage=control-dial result=ok peer=%s "
-             "peerMapping=%d hellos=%u acks=%u foreign=%u rejected=%u",
-             dialled.peer().str().c_str(),
-             lastDialStatus.peerMappingKnown ? 1 : 0,
-             dialled.stats().hellosSent, dialled.stats().helloAcksReceived,
-             dialled.stats().foreignDatagrams, dialled.stats().rejected);
-    }
+    qnet::ControlLink& control = _hasEosTunnel
+        ? *_eosTunnel.controlLink
+        : (target.controlViaRelay
+               ? static_cast<qnet::ControlLink&>(throughDoor)
+               : dialled);
 
     qnet::ControlLink::Received rx;
     const auto receive = [&](uint8_t expected) -> bool {
@@ -2126,41 +2175,59 @@ void SystemRouteIo::controlExchange(const SpectateTarget& target,
     }
 
     std::string routeError;
-    if (!decodeSpectateRouteCandidates(
-            info.sourceRoutes, info.sessionId, out.candidates,
-            kMaxControlSpectateCandidates, out.candidateCount, routeError)) {
-        out.outcome = ControlOutcome::Error;
-        out.error = routeError;
-        return;
+    if (_hasEosTunnel) {
+        out.outcome = ControlOutcome::Ok;
+        out.sourceDirect = _eosTunnel.bridgeEndpoint;
+        out.sourceUdpPort = _eosTunnel.bridgeEndpoint.port;
+        out.candidateCount = 0;
+        out.sourceConfirmedLive = true;
+        out.identity.sessionId = info.sessionId;
+        out.identity.cookie.low = info.keyLow;
+        out.identity.cookie.high = info.keyHigh;
+        out.simulationContract = info.simulationContract;
+        out.compatibilityIdentity = info.compatibilityIdentity;
+        out.observedPublicIpv4BE = 0;
+        out.viewerCount = info.viewerCount;
+        out.viewerCapacity = info.viewerCapacity;
+        out.relayRoom = {};
+        out.relayViewerAccessToken = {};
+    } else {
+        if (!decodeSpectateRouteCandidates(
+                info.sourceRoutes, info.sessionId, out.candidates,
+                kMaxControlSpectateCandidates, out.candidateCount, routeError)) {
+            out.outcome = ControlOutcome::Error;
+            out.error = routeError;
+            return;
+        }
+
+        RouteEndpoint direct{};
+        std::string error;
+        const uint16_t udpPort =
+            info.spectatorPort != 0 ? info.spectatorPort : target.directUdpPort;
+        if (udpPort != 0)
+            resolveHost(target.hostText, udpPort, direct, error);
+
+        out.outcome = ControlOutcome::Ok;
+        out.sourceDirect = direct;
+        out.sourceUdpPort = udpPort;
+        out.sourceConfirmedLive = true;
+        out.identity.sessionId = info.sessionId;
+        out.identity.cookie.low = info.keyLow;
+        out.identity.cookie.high = info.keyHigh;
+        out.simulationContract = info.simulationContract;
+        out.compatibilityIdentity = info.compatibilityIdentity;
+        out.observedPublicIpv4BE = info.sourceRoutes.observedPublicIpv4BE;
+        out.viewerCount = info.viewerCount;
+        out.viewerCapacity = info.viewerCapacity;
+        out.relayRoom = {
+            info.relayRoomLow,
+            info.relayRoomHigh,
+        };
+        out.relayViewerAccessToken = {
+            info.relayViewerAccessLow,
+            info.relayViewerAccessHigh,
+        };
     }
-
-    RouteEndpoint direct{};
-    std::string error;
-    const uint16_t udpPort =
-        info.spectatorPort != 0 ? info.spectatorPort : target.directUdpPort;
-    if (udpPort != 0)
-        resolveHost(target.hostText, udpPort, direct, error);
-
-    out.outcome = ControlOutcome::Ok;
-    out.sourceDirect = direct;
-    out.sourceUdpPort = udpPort;
-    out.sourceConfirmedLive = true;
-    out.identity.sessionId = info.sessionId;
-    out.identity.cookie.low = info.keyLow;
-    out.identity.cookie.high = info.keyHigh;
-    out.simulationContract = info.simulationContract;
-    out.compatibilityIdentity = info.compatibilityIdentity;
-    out.observedPublicIpv4BE = info.sourceRoutes.observedPublicIpv4BE;
-    out.viewerCount = info.viewerCount;
-    out.viewerCapacity = info.viewerCapacity;
-    out.relayRoom = {
-        info.relayRoomLow,
-        info.relayRoomHigh,
-    };
-    out.relayViewerAccessToken = {
-        info.relayViewerAccessLow,
-        info.relayViewerAccessHigh,
-    };
     qnetplay::spectator::SpectatorGrant admitted{};
     if (!decodeGrantWire(info.grant, admitted)
         || admitted.sessionId != target.sessionId
@@ -2200,37 +2267,47 @@ bool SystemRouteIo::controlRelease(const SpectateTarget& target,
     }
 
     qnet::UdpSock controlSocket;
-    if (!controlSocket.open(0)) {
-        error = "could not open a socket to release spectator admission";
-        return false;
-    }
-    RouteEndpoint resolved{};
-    if (!resolveHost(target.hostText, target.hostPort, resolved, error)) {
-        if (error.empty()) error = "could not resolve the spectator host";
-        return false;
-    }
-    qnet::Endpoint advertised = toQnet(resolved);
-    RouteEndpoint punchRoute{};
-    const bool punchReady =
-        punchRelayEndpointForTarget(target, punchRoute);
-    const qnet::Endpoint punchRelay = toQnet(punchRoute);
-
     qnet::UdpControlLink dialled;
     qnet::TcpConn doorConn;
     qnet::TcpControlLink throughDoor(doorConn);
-    qnet::ControlLink& control = target.controlViaRelay
-        ? static_cast<qnet::ControlLink&>(throughDoor) : dialled;
-    std::string dialError;
-    const bool reached = target.controlViaRelay
-        ? knockForControl(target, advertised, doorConn, dialError)
-        : qnet::dialControlLink(controlSocket, advertised,
-                                punchReady ? &punchRelay : nullptr, 8000,
-                                dialled, nullptr, dialError);
-    if (!reached) {
-        error = "could not reach the host to release spectator admission";
-        if (!dialError.empty()) error += " - " + dialError;
-        return false;
+    if (_hasEosTunnel) {
+        if (_eosTunnel.beginControlExchange && !_eosTunnel.beginControlExchange()) {
+            error = "EOS spectator control connection closed before release";
+            return false;
+        }
+    } else {
+        if (!controlSocket.open(0)) {
+            error = "could not open a socket to release spectator admission";
+            return false;
+        }
+        RouteEndpoint resolved{};
+        if (!resolveHost(target.hostText, target.hostPort, resolved, error)) {
+            if (error.empty()) error = "could not resolve the spectator host";
+            return false;
+        }
+        qnet::Endpoint advertised = toQnet(resolved);
+        RouteEndpoint punchRoute{};
+        const bool punchReady =
+            punchRelayEndpointForTarget(target, punchRoute);
+        const qnet::Endpoint punchRelay = toQnet(punchRoute);
+
+        std::string dialError;
+        const bool reached = target.controlViaRelay
+            ? knockForControl(target, advertised, doorConn, dialError)
+            : qnet::dialControlLink(controlSocket, advertised,
+                                    punchReady ? &punchRelay : nullptr, 8000,
+                                    dialled, nullptr, dialError);
+        if (!reached) {
+            error = "could not reach the host to release spectator admission";
+            if (!dialError.empty()) error += " - " + dialError;
+            return false;
+        }
     }
+    qnet::ControlLink& control = _hasEosTunnel
+        ? *_eosTunnel.controlLink
+        : (target.controlViaRelay
+               ? static_cast<qnet::ControlLink&>(throughDoor)
+               : dialled);
 
     qnet::ControlLink::Received rx;
     const auto receive = [&](uint8_t expected) -> bool {
@@ -2483,8 +2560,9 @@ void SystemRouteIo::relayRelease() {
 
 }
 
-std::unique_ptr<RouteIo> makeSystemRouteIo() {
-    return std::unique_ptr<RouteIo>(new SystemRouteIo());
+std::unique_ptr<RouteIo> makeSystemRouteIo(
+    const EosSpectatorTunnel* eosTunnel) {
+    return std::unique_ptr<RouteIo>(new SystemRouteIo(eosTunnel));
 }
 
 SpectatePreflightResult preflightSpectate(
@@ -2497,7 +2575,9 @@ SpectatePreflightResult preflightSpectate(
 
 #else
 
-std::unique_ptr<RouteIo> makeSystemRouteIo() { return nullptr; }
+std::unique_ptr<RouteIo> makeSystemRouteIo(const EosSpectatorTunnel*) {
+    return nullptr;
+}
 
 SpectatePreflightResult preflightSpectate(
     const SpectateTarget& target,

@@ -107,6 +107,7 @@ add_library(qoh99net STATIC
     src/net/Sockets.cpp
     src/net/Reliable.cpp
     src/net/ControlLink.cpp
+    src/net/EosFraming.cpp
     src/net/RelayProtocol.cpp
     src/net/RelayClient.cpp
     src/net/Autopunch.cpp
@@ -353,6 +354,7 @@ add_executable(qoh99caster
     src/relay/RelayService.cpp
     src/relay/RelayServerCore.cpp
     src/relay/RelayServiceVerb.cpp
+    src/net/EosRelay.cpp
     src/tests/Tests.cpp
 )
 target_include_directories(qoh99caster PRIVATE
@@ -533,6 +535,78 @@ if(QOH99_SDL3_DLL)
     list(APPEND QOH99_INPUT_SDL_SOURCES src/input/SdlControllerBackend.cpp)
     message(STATUS "SDL3 controller backend pinned: ${QOH99_SDL3_DLL}")
 endif()
+
+include("${CMAKE_CURRENT_SOURCE_DIR}/eos_credentials.local.cmake" OPTIONAL)
+set(QOH99_EOS_DLL "")
+set(QOH99_EOS_IMPLIB "")
+set(QOH99_EOS_VCRUNTIME_DLL "")
+set(QOH99_EOS_MSVCP_DLL "")
+set(QOH99_DIST_EOS_FILES "")
+if(QOH99_EOS_SDK_DIR
+   AND QOH99_EOS_PRODUCT_ID
+   AND QOH99_EOS_SANDBOX_ID
+   AND QOH99_EOS_DEPLOYMENT_ID
+   AND QOH99_EOS_CLIENT_ID
+   AND QOH99_EOS_CLIENT_SECRET)
+    set(_eos_dll "${QOH99_EOS_SDK_DIR}/Bin/EOSSDK-Win32-Shipping.dll")
+    set(_eos_lib "${QOH99_EOS_SDK_DIR}/Lib/EOSSDK-Win32-Shipping.lib")
+    set(_eos_hdr "${QOH99_EOS_SDK_DIR}/Include/eos_sdk.h")
+    if(EXISTS "${_eos_dll}" AND EXISTS "${_eos_lib}" AND EXISTS "${_eos_hdr}")
+        if(QOH99_EOS_DLL_SHA256)
+            file(SHA256 "${_eos_dll}" QOH99_EOS_ACTUAL_SHA256)
+            if(NOT QOH99_EOS_ACTUAL_SHA256 STREQUAL QOH99_EOS_DLL_SHA256)
+                message(FATAL_ERROR
+                    "pinned EOSSDK-Win32-Shipping.dll hash mismatch: expected "
+                    "${QOH99_EOS_DLL_SHA256} got ${QOH99_EOS_ACTUAL_SHA256}")
+            endif()
+        endif()
+        set(QOH99_EOS_DLL "${_eos_dll}")
+        set(QOH99_EOS_IMPLIB "${_eos_lib}")
+        set(QOH99_DIST_EOS_FILES "EOSSDK-Win32-Shipping.dll")
+        if(QOH99_EOS_CRT_DIR
+           AND EXISTS "${QOH99_EOS_CRT_DIR}/vcruntime140.dll"
+           AND EXISTS "${QOH99_EOS_CRT_DIR}/msvcp140.dll")
+            set(_eos_vcrt "${QOH99_EOS_CRT_DIR}/vcruntime140.dll")
+            set(_eos_msvcp "${QOH99_EOS_CRT_DIR}/msvcp140.dll")
+            if(QOH99_EOS_VCRUNTIME_SHA256)
+                file(SHA256 "${_eos_vcrt}" QOH99_EOS_VCRT_ACTUAL_SHA256)
+                if(NOT QOH99_EOS_VCRT_ACTUAL_SHA256 STREQUAL QOH99_EOS_VCRUNTIME_SHA256)
+                    message(FATAL_ERROR
+                        "pinned vcruntime140.dll hash mismatch: expected "
+                        "${QOH99_EOS_VCRUNTIME_SHA256} got ${QOH99_EOS_VCRT_ACTUAL_SHA256}")
+                endif()
+            endif()
+            if(QOH99_EOS_MSVCP_SHA256)
+                file(SHA256 "${_eos_msvcp}" QOH99_EOS_MSVCP_ACTUAL_SHA256)
+                if(NOT QOH99_EOS_MSVCP_ACTUAL_SHA256 STREQUAL QOH99_EOS_MSVCP_SHA256)
+                    message(FATAL_ERROR
+                        "pinned msvcp140.dll hash mismatch: expected "
+                        "${QOH99_EOS_MSVCP_SHA256} got ${QOH99_EOS_MSVCP_ACTUAL_SHA256}")
+                endif()
+            endif()
+            set(QOH99_EOS_VCRUNTIME_DLL "${_eos_vcrt}")
+            set(QOH99_EOS_MSVCP_DLL "${_eos_msvcp}")
+            list(APPEND QOH99_DIST_EOS_FILES vcruntime140.dll msvcp140.dll)
+            message(STATUS "EOS app-local x86 CRT pinned: ${QOH99_EOS_CRT_DIR}")
+        endif()
+        message(STATUS "EOS P2P relay backend pinned: ${QOH99_EOS_DLL}")
+    else()
+        message(STATUS "EOS P2P relay SDK files incomplete at ${QOH99_EOS_SDK_DIR}; building without EOS")
+    endif()
+endif()
+if(QOH99_EOS_DLL)
+    target_include_directories(qoh99caster PRIVATE "${QOH99_EOS_SDK_DIR}/Include")
+    target_compile_definitions(qoh99caster PRIVATE
+        QOH99_WITH_EOS=1
+        "QOH99_EOS_PRODUCT_ID=\"${QOH99_EOS_PRODUCT_ID}\""
+        "QOH99_EOS_SANDBOX_ID=\"${QOH99_EOS_SANDBOX_ID}\""
+        "QOH99_EOS_DEPLOYMENT_ID=\"${QOH99_EOS_DEPLOYMENT_ID}\""
+        "QOH99_EOS_CLIENT_ID=\"${QOH99_EOS_CLIENT_ID}\""
+        "QOH99_EOS_CLIENT_SECRET=\"${QOH99_EOS_CLIENT_SECRET}\"")
+    # delay-loaded so a missing EOSSDK-Win32-Shipping.dll degrades cleanly instead of aborting before main()
+    target_link_libraries(qoh99caster PRIVATE "${QOH99_EOS_IMPLIB}" delayimp)
+    target_link_options(qoh99caster PRIVATE "/DELAYLOAD:EOSSDK-Win32-Shipping.dll")
+endif()
 add_library(qoh99_input STATIC
     src/input/BindingEvaluator.cpp
     src/input/ModeControlEvaluator.cpp
@@ -592,6 +666,7 @@ add_executable(qoh99_network_tests
     src/netplay/tests/test_relay_protocol.cpp
     src/netplay/tests/test_relay_client.cpp
     src/netplay/tests/test_relay_route.cpp
+    src/netplay/tests/test_eos_framing.cpp
     src/netplay/tests/test_runtime_session_ui.cpp
     src/game/tests/test_direct_boot_training.cpp
     src/game/tests/test_native_hud_policy.cpp
@@ -1817,6 +1892,15 @@ endif()
 if(QOH99_SDL3_DLL)
     list(APPEND _qoh99_deploy_files "${QOH99_SDL3_DLL}")
 endif()
+if(QOH99_EOS_DLL)
+    list(APPEND _qoh99_deploy_files "${QOH99_EOS_DLL}")
+endif()
+if(QOH99_EOS_VCRUNTIME_DLL)
+    list(APPEND _qoh99_deploy_files "${QOH99_EOS_VCRUNTIME_DLL}")
+endif()
+if(QOH99_EOS_MSVCP_DLL)
+    list(APPEND _qoh99_deploy_files "${QOH99_EOS_MSVCP_DLL}")
+endif()
 add_custom_target(qoh99_deploy
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
         ${_qoh99_deploy_files} "${QOH99_DEPLOY_ROOT}/"
@@ -1842,6 +1926,21 @@ install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/packaging/defender_exclusions.cmd"
     COMPONENT Qoh99Distribution)
 if(QOH99_SDL3_DLL)
     install(FILES "${QOH99_SDL3_DLL}"
+        DESTINATION .
+        COMPONENT Qoh99Distribution)
+endif()
+if(QOH99_EOS_DLL)
+    install(FILES "${QOH99_EOS_DLL}"
+        DESTINATION .
+        COMPONENT Qoh99Distribution)
+endif()
+if(QOH99_EOS_VCRUNTIME_DLL)
+    install(FILES "${QOH99_EOS_VCRUNTIME_DLL}"
+        DESTINATION .
+        COMPONENT Qoh99Distribution)
+endif()
+if(QOH99_EOS_MSVCP_DLL)
+    install(FILES "${QOH99_EOS_MSVCP_DLL}"
         DESTINATION .
         COMPONENT Qoh99Distribution)
 endif()
@@ -1918,6 +2017,7 @@ if(TARGET ddraw)
             README_ja.txt
             defender_exclusions.cmd
             SDL3.dll
+            ${QOH99_DIST_EOS_FILES}
             launch_wine.sh
             ${QOH99_DIST_MOVIE_FILES}
             ${QOH99_DIST_INDEO_FILES}
@@ -1931,6 +2031,10 @@ if(TARGET ddraw)
             "-DDDRAW_SOURCE=$<TARGET_FILE:ddraw>"
             "-DSDL3_SOURCE=${QOH99_SDL3_DLL}"
             "-DSDL3_EXPECTED_SHA256=${QOH99_SDL3_DLL_SHA256}"
+            "-DEOS_DLL_SOURCE=${QOH99_EOS_DLL}"
+            "-DEOS_DLL_EXPECTED_SHA256=${QOH99_EOS_DLL_SHA256}"
+            "-DEOS_VCRUNTIME_SOURCE=${QOH99_EOS_VCRUNTIME_DLL}"
+            "-DEOS_MSVCP_SOURCE=${QOH99_EOS_MSVCP_DLL}"
             "-DOPENING_AVI_SOURCE=${QOH99_OPENING_AVI}"
             "-DINDEO_DRIVER_SOURCE=${QOH99_INDEO_DRIVER}"
             -P "${QOH99_DIST_VERIFY}"

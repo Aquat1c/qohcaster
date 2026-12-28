@@ -18,6 +18,7 @@ logs/
 /.idea/
 *.user
 __pycache__/
+eos_credentials.local.cmake
 
 # Game files and research dumps never belong here
 *.exe

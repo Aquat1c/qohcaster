@@ -124,6 +124,7 @@ The caster does not only talk to the address you type. This is everything it con
 | `stun.l.google.com:19302`, `stun1.l.google.com:19302`, `stun.cloudflare.com:3478`, `stun.nextcloud.com:3478` | When discovering your public endpoint | STUN binding fallback to learn your external IPv4 address. |
 | `https://api.ipify.org/`, then `https://ipv4.icanhazip.com/` | Each caster launch | Detects your public IP so it can be shown and copied. Override with `QOH99_PUBLIC_IP_OVERRIDE`. |
 | Your router only: PCP / NAT-PMP (port 5351), UPnP-IGD (SSDP `239.255.255.250:1900`, then HTTP) | While hosting | Opens your host and spectator ports |
+| Epic Online Services (EOS) P2P / relay (only in builds packaged with `EOSSDK-Win32-Shipping.dll`) | When direct UDP and hole punching both fail | Automatic P2P and relay fallback for matches and spectators; no account or setup required. |
 
 **Firewall.** Allow `qoh99caster.exe` for UDP. Ordinary play has no TCP listener or control channel. Outbound TCP is used only for UPnP, public-IP detection and an optional relay you run yourself.
 

@@ -58,6 +58,16 @@ Every caster launch writes its logs. The caster raises the session's issue latch
 | `0`, `off`, `false` | Quiet: only recent context is kept, in memory, until an issue is raised. A quiet session without an issue leaves no file. |
 | `1`, `on`, `true` | Written from the first record in every process, including the DLL's early log and a game started without the caster. |
 
+EOS P2P relay diagnostics use the `[eos]` prefix for lifecycle, lobby, peer type (`direct`/`relayed`), periodic P2P diagnostics (`relay`, `nat`, packet queue usage), interrupted/closed reasons, member-status changes, and packet-counter summaries, and `[eos.sdk]` for SDK log lines (Warning+ globally, `EOS_LOG_Verbose` by default for P2P, Lobby, and Connect, and Info+ for HTTP). Passing `--force-eos` to `host`, `join`, `spectate`, or `status` skips direct UDP and forces the EOS path.
+
+| Variable | Effect |
+| --- | --- |
+| `QOH99_EOS_LOG_LEVEL` | Overrides the EOS SDK log level for P2P, Lobby, and Connect (`warning`, `info`, `verbose`, or `veryverbose`; defaults to `verbose`). |
+| `QOH99_EOS_FORCE_RELAY=1` | Forces `EOS_RC_ForceRelays` instead of the default `EOS_RC_AllowRelays` so EOS always routes P2P traffic through Epic relay servers. |
+| `QOH99_EOS_EPHEMERAL_ID=1` | Deletes any cached local DeviceID before login so two processes on the same Windows account get distinct product user IDs. |
+| `QOH99_EOS_LOBBY_OVERRIDE` | Uses a fixed valid lobby ID (4-64 chars) for player rendezvous instead of deriving one from the advertised endpoint. |
+| `QOH99_EOS_SPEC_LOBBY_OVERRIDE` | Uses a fixed valid lobby ID (4-64 chars) for spectator/status rendezvous instead of deriving one from the advertised endpoint. |
+
 In a log that is still quiet, records start reaching the disk when one of these holds:
 
 - `issue()` was called in any module or process that uses the same session directory.

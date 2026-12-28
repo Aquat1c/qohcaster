@@ -35,6 +35,7 @@
 #include "../net/AutopunchPeerSet.h"
 #include "../net/AutopunchSession.h"
 #include "../net/ControlDatagramForward.h"
+#include "../net/EosRelay.h"
 #include "../net/RelayClient.h"
 #include "../net/RelayRoute.h"
 #include "../net/RouteRttEstimator.h"
@@ -958,12 +959,47 @@ struct HostControlEndpoint {
     uint64_t punchHoldUntilMs = 0;
     std::shared_ptr<HostPortMaps> portMaps;
     qnet::relay::HostDoor door;
+    qnet::eos::EosSpectatorDoor eosSpecDoor;
+    std::string eosSpecLobbyId;
     uint64_t serviceCalls = 0;
     uint64_t nextServiceEvidenceMs = 0;
 
     ~HostControlEndpoint() {
+        closeEosSpectatorDoor();
         if (sidecarControlIngress)
             qclient::spectator::setSidecarControlIngressEnabled(false);
+    }
+
+    bool openEosSpectatorDoor(const std::string& lobbyId) {
+        if (lobbyId.empty() || !qnet::eos::isAvailable()) return false;
+        if (eosSpecDoor.isOpen() && eosSpecLobbyId == lobbyId) return true;
+        std::string eosErr;
+        if (eosSpecDoor.open(lobbyId, eosErr)) {
+            eosSpecLobbyId = lobbyId;
+            QLOG("[host-auto] eos-spec-door opening lobby=%s", eosSpecLobbyId.c_str());
+            return true;
+        }
+        QLOG("[host-auto] eos-spec-door unavailable: %s", eosErr.c_str());
+        return false;
+    }
+
+    void setEosSpectatorSidecarPort(uint16_t port) {
+        eosSpecDoor.setSidecarTargetPort(port);
+        if (port != 0)
+            QLOG("[host-auto] eos-spec-door bridging QSP to 127.0.0.1:%u",
+                 static_cast<unsigned>(port));
+    }
+
+    void closeEosSpectatorDoor() {
+        if (eosSpecDoor.isOpen()) {
+            QLOG("[host-auto] eos-spec-door closing lobby=%s", eosSpecLobbyId.c_str());
+            eosSpecDoor.close();
+            eosSpecLobbyId.clear();
+        }
+    }
+
+    std::unique_ptr<qnet::eos::EosSpectatorVisitor> acceptEosVisitor() {
+        return eosSpecDoor.acceptControlTurn();
     }
 
     bool open(uint16_t advertisedPort, std::string& error) {
@@ -1272,7 +1308,7 @@ struct HostControlEndpoint {
     }
 
     void servicePunch() {
-        if (punchPausedForRendezvous) return;
+        if (punchPausedForRendezvous || !socket.isOpen()) return;
         const uint64_t nowMs = nowUs() / 1000ull;
         if (!punchReady) retryPunchLookup(nowMs);
         if (!punchReady || punchHeld(nowMs)) return;
@@ -1320,7 +1356,8 @@ struct HostControlEndpoint {
                  sidecarControlListener.liveLinks());
             nextServiceEvidenceMs = nowMs + 5000ull;
         }
-        listener.pump(waitMs);
+        if (socket.isOpen()) listener.pump(waitMs);
+        else if (waitMs > 0) Sleep(static_cast<DWORD>(waitMs));
         if (sidecarControlIngress) sidecarControlListener.pump(0);
     }
 };
@@ -2389,17 +2426,22 @@ struct PumpCtx {
     bool haveSpectateInfo = false;
 };
 
-enum class Pump { Got, Timeout, PeerClosed, PeerError, RemoteError };
+enum class Pump { Got, Timeout, PeerClosed, PeerError, RemoteError, Yield };
 
 Pump pumpRecv(ControlLink& ctrl, PumpCtx& ctx, uint8_t expected, int timeoutMs,
-              TcpConn::Received& rx, std::string* remoteErr = nullptr) {
+              TcpConn::Received& rx, std::string* remoteErr = nullptr,
+              const std::function<bool()>& shouldYield = {}) {
     const uint64_t deadline = nowUs() + (uint64_t)timeoutMs * 1000;
     for (;;) {
+        if (shouldYield && shouldYield()) return Pump::Yield;
         int64_t remainMs = ((int64_t)deadline - (int64_t)nowUs()) / 1000;
         if (remainMs < 0) remainMs = 0;
-        TcpConn::Rs rs = ctrl.recvMsgEx(rx, (int)remainMs);
+        const int sliceMs = (shouldYield && remainMs > 50) ? 50 : (int)remainMs;
+        TcpConn::Rs rs = ctrl.recvMsgEx(rx, sliceMs);
         switch (rs) {
-            case TcpConn::Rs::Timeout: return Pump::Timeout;
+            case TcpConn::Rs::Timeout:
+                if (shouldYield && nowUs() < deadline) continue;
+                return Pump::Timeout;
             case TcpConn::Rs::Closed:  return Pump::PeerClosed;
             case TcpConn::Rs::Corrupt: return Pump::PeerError;
             case TcpConn::Rs::Error:   return Pump::PeerError;
@@ -4009,7 +4051,8 @@ bool hostUdpRendezvous(ControlLink& ctrl, PumpCtx& pump, UdpSock& udp,
                        RouteProbeService* svc = nullptr,
                        const qnet::CandidateEndpoint* clientCandidates = nullptr,
                        size_t clientCandidateCount = 0,
-                       SharedUdpContext* shared = nullptr) {
+                       SharedUdpContext* shared = nullptr,
+                       bool eosTunnel = false) {
     qnetplay::CoreConfig config{};
     config.localRole = qnetplay::wire::PeerRole::Host;
     config.localPlayer = negotiated.hostPlayer == 1 ? 0 : 1;
@@ -4067,7 +4110,7 @@ bool hostUdpRendezvous(ControlLink& ctrl, PumpCtx& pump, UdpSock& udp,
                  st.punchesReceived, st.shiftedPortProbesLearned);
         }
     } hostPunchSummary{hostPunch};
-    {
+    if (!eosTunnel) {
         Endpoint punchRelay{};
         std::string punchRelayError;
         if (autopunchRelayEndpoint(punchRelay, punchRelayError)) {
@@ -4119,7 +4162,9 @@ bool hostUdpRendezvous(ControlLink& ctrl, PumpCtx& pump, UdpSock& udp,
             const qnetplay::Endpoint peer = core.peerEndpoint();
             samplingStarted = true;
             if (!sampleCommittedRoute(udp, *svc, &core,
-                                      directLabelForPeer(peer.ipv4, false),
+                                      eosTunnel
+                                          ? static_cast<uint8_t>(qnet::RouteLabel::Relay)
+                                          : directLabelForPeer(peer.ipv4, false),
                                       toSocketEndpoint(peer), "host", error,
                                       shared)) {
                 return false;
@@ -4140,7 +4185,7 @@ bool hostUdpRendezvous(ControlLink& ctrl, PumpCtx& pump, UdpSock& udp,
                 }
                 if (!bodyAs(rx, proposal)
                     || proposal.sessionId != negotiated.sessionId
-                    || proposal.routeKind != ROUTE_DIRECT
+                    || proposal.routeKind != (eosTunnel ? ROUTE_RELAY : ROUTE_DIRECT)
                     || !validRouteSelectionFields(proposal.routeKind,
                                                   proposal.routeLabel,
                                                   0u)
@@ -5617,7 +5662,11 @@ uint64_t serveVisitor(HostControlEndpoint& control, const SpectateInfo& live,
     control.service(0);
     qnet::UdpControlLink* visitor = control.acceptOne();
     TcpConn doorConn;
-    if (visitor == nullptr && !control.acceptAtDoor(live, doorConn)) return 0;
+    std::unique_ptr<qnet::eos::EosSpectatorVisitor> eosVisitor;
+    if (visitor == nullptr && !control.acceptAtDoor(live, doorConn)) {
+        eosVisitor = control.acceptEosVisitor();
+        if (!eosVisitor) return 0;
+    }
     struct Release {
         HostControlEndpoint& control;
         qnet::UdpControlLink* link;
@@ -5625,12 +5674,17 @@ uint64_t serveVisitor(HostControlEndpoint& control, const SpectateInfo& live,
     } release{ control, visitor };
     TcpControlLink doorLink(doorConn);
     qnet::ControlLink& visitorLink = visitor != nullptr
-        ? static_cast<qnet::ControlLink&>(*visitor) : doorLink;
-    // a door visitor's own address is unknown here: zero means no per-address limit and no punching
+        ? static_cast<qnet::ControlLink&>(*visitor)
+        : (eosVisitor != nullptr
+               ? eosVisitor->controlLink()
+               : static_cast<qnet::ControlLink&>(doorLink));
+    // a door or EOS visitor's own IP is unknown here: zero means no per-address limit and no punching
     const Endpoint visitorPeer =
         visitor != nullptr ? visitor->peer() : Endpoint{};
     const std::string visitorName =
-        visitor != nullptr ? visitorPeer.str() : std::string("relay-door");
+        visitor != nullptr ? visitorPeer.str()
+        : (eosVisitor != nullptr ? eosVisitor->peerLabel()
+                                 : std::string("relay-door"));
     QLOG("[host-control-visitor] stage=accepted peer=%s",
          visitorName.c_str());
     PumpCtx ctx;
@@ -6140,6 +6194,8 @@ private:
             Sleep(10);
         }
         if (expired) {
+            endpoint->setEosSpectatorSidecarPort(0);
+            endpoint->closeEosSpectatorDoor();
             (void)qclient::spectator::stopSidecar(false);
         }
         QLOG("[spectator-control] retained owner stopped session=%u "
@@ -8066,6 +8122,8 @@ bool launchOnlineSynchronized(
                 if (status.serving
                     && status.boundPort == sidecar->advertisedPort) {
                     sidecarStarted = true;
+                    if (liveListener != nullptr)
+                        liveListener->setEosSpectatorSidecarPort(status.boundPort);
                     QLOG("[spectator.sidecar] serving on UDP %u policy=%s",
                          static_cast<unsigned>(status.boundPort),
                          admissionPolicyName(sidecar->config.policy));
@@ -8159,10 +8217,14 @@ bool launchOnlineSynchronized(
     }
     struct SidecarStopper {
         bool active = false;
+        HostControlEndpoint* endpoint = nullptr;
         ~SidecarStopper() {
-            if (active) qclient::spectator::stopSidecar(false);
+            if (active) {
+                if (endpoint != nullptr) endpoint->setEosSpectatorSidecarPort(0);
+                qclient::spectator::stopSidecar(false);
+            }
         }
-    } sidecarStopper;
+    } sidecarStopper{ false, liveListener.get() };
     sidecarStopper.active = sidecarStarted || clientPrivateSidecarStarted;
 
     const RuntimeSync local =
@@ -8551,7 +8613,12 @@ HostAttempt hostNegotiate(Settings& s, qui::Console* con, ControlLink& ctrl,
                            bool rendezvousOnly = false,
                            std::shared_ptr<HostControlEndpoint> liveListener =
                                {},
-                           const std::string& advertisedPlayerAddress = {}) {
+                           const std::string& advertisedPlayerAddress = {},
+                           const Endpoint* eosTunnelPeer = nullptr,
+                           std::function<void()> onTwoWayConfirmed = {},
+                           bool quietUntilVersion = false,
+                           std::function<bool()> yieldBeforeVersion = {},
+                           const char* eosConnectionType = nullptr) {
     std::unique_ptr<ScopedHostControlPump> relayControlPump;
     if (relay != nullptr && liveListener != nullptr) {
         relayControlPump =
@@ -8583,9 +8650,41 @@ HostAttempt hostNegotiate(Settings& s, qui::Console* con, ControlLink& ctrl,
     VersionConfig myVer{ kProtocolVersion };
     if (!ctrl.sendMsg(MSG_VERSION_CONFIG, &myVer, sizeof(myVer)))
         return loopBack("send failed (version), err=" + std::to_string(ctrl.lastError()));
-    switch (pumpRecv(ctrl, ctx, MSG_VERSION_CONFIG, 5000, rx, &remoteErr)) {
-        case Pump::Got: break;
-        case Pump::Timeout:     return loopBack("No version from client within 5 s");
+    // TURN candidate gathering can finish ~5 s after host established; keep direct UDP at 5 s for fast one-way hello drop
+    const int versionWaitMs =
+        std::strcmp(ctrl.transportName(), "eos-p2p") == 0 ? 15000 : 5000;
+    switch (pumpRecv(ctrl, ctx, MSG_VERSION_CONFIG, versionWaitMs, rx, &remoteErr,
+                     yieldBeforeVersion)) {
+        case Pump::Got:
+            if (quietUntilVersion) {
+                info(con, "Direct client connected from " + clientEp.str()
+                          + "; negotiating...");
+            }
+            break;
+        case Pump::Yield:
+            QLOG("[host-control] yielding unconfirmed direct peer=%s to alternate peer",
+                 clientEp.str().c_str());
+            ctrl.close();
+            return HostAttempt::LoopBack;
+        case Pump::Timeout:
+            if (quietUntilVersion) {
+                if (const auto* udpLink = dynamic_cast<const qnet::UdpControlLink*>(&ctrl)) {
+                    const qnet::UdpControlLink::Stats& st = udpLink->stats();
+                    QLOG("[host-control] one-way direct probe timed out peer=%s "
+                         "waitMs=%d hellosRx=%u acksTx=%u ctrlRx=%u foreignRx=%u "
+                         "rejected=%u sendFailures=%u lastErr=%d",
+                         clientEp.str().c_str(), versionWaitMs, st.hellosReceived,
+                         st.helloAcksSent, st.controlDatagrams, st.foreignDatagrams,
+                         st.rejected, st.sendFailures, udpLink->lastError());
+                } else {
+                    QLOG("[host-control] one-way direct probe timed out peer=%s waitMs=%d",
+                         clientEp.str().c_str(), versionWaitMs);
+                }
+                ctrl.close();
+                return HostAttempt::LoopBack;
+            }
+            return loopBack("No version from client within "
+                            + std::to_string(versionWaitMs / 1000) + " s");
         case Pump::PeerClosed:  return loopBack("Client disconnected during version exchange");
         case Pump::RemoteError: return loopBack("Client error: " + remoteErr);
         default:                return loopBack("Socket error, err=" + std::to_string(ctrl.lastError()));
@@ -8708,6 +8807,7 @@ HostAttempt hostNegotiate(Settings& s, qui::Console* con, ControlLink& ctrl,
     const std::string clientDisplayName =
         qgame::playerNameForUtf8Display(
             clientName, theirInit.nameCodePage);
+    if (onTwoWayConfirmed) onTwoWayConfirmed();
     QLOG("[host] client '%s' at %s (their UDP data port=%u - diagnostic only, "
          "the DLL learns the real peer from its first datagram)",
          clientDisplayName.c_str(), clientEp.str().c_str(),
@@ -8925,7 +9025,7 @@ HostAttempt hostNegotiate(Settings& s, qui::Console* con, ControlLink& ctrl,
     }
 
     const bool sharedControlSocket =
-        relay == nullptr && liveListener != nullptr
+        relay == nullptr && eosTunnelPeer == nullptr && liveListener != nullptr
         && &udp == &liveListener->socket;
     SharedUdpContext sharedUdp{};
     struct SharedHostSinkGuard {
@@ -9017,9 +9117,13 @@ HostAttempt hostNegotiate(Settings& s, qui::Console* con, ControlLink& ctrl,
         ? hostRelayUdpRendezvous(ctrl, ctx, udp, *relay, np, lockedPeer,
                                  proposal, udpError, &probeService,
                                  clientCandidates, clientCandidateCount)
-        : hostUdpRendezvous(ctrl, ctx, udp, clientEp, np, lockedPeer,
-                            proposal, udpError, &probeService,
-                            clientCandidates, clientCandidateCount, sharedPtr);
+        : hostUdpRendezvous(ctrl, ctx, udp,
+                            eosTunnelPeer ? *eosTunnelPeer : clientEp, np,
+                            lockedPeer, proposal, udpError, &probeService,
+                            eosTunnelPeer ? nullptr : clientCandidates,
+                            eosTunnelPeer ? 0 : clientCandidateCount,
+                            sharedPtr,
+                            eosTunnelPeer != nullptr);
     if (sharedPtr != nullptr) sharedPtr->logSummary("host");
     if (!rendezvousOk)
         return loopBack(udpError);
@@ -9229,8 +9333,11 @@ HostAttempt hostNegotiate(Settings& s, qui::Console* con, ControlLink& ctrl,
     QLOG("[route-label] role=host session=%u kind=%s label=%s routeId=%u",
          commit.sessionId, routeText(commit.routeKind),
          routeLabelText(commit.routeLabel), commit.routeId);
+    const std::string readyRouteLabel = eosConnectionType != nullptr
+        ? (std::string("EOS ") + eosConnectionType)
+        : std::string(routeText(confirmed.routeKind));
     info(con, std::string("Connection ready (")
-              + routeText(confirmed.routeKind) + ") - opponent uses delay "
+              + readyRouteLabel + ") - opponent uses delay "
               + std::to_string(confirmed.clientTuning.delay)
               + " | rollback "
               + std::to_string(confirmed.clientTuning.rollback)
@@ -9568,12 +9675,18 @@ int runAutomaticHost(Settings& s, qui::Console* con, int flagDelay = -1,
                       int flagRollback = -1,
                       bool hiddenDesktop = false,
                       bool forceRelay = false,
-                      bool rendezvousOnly = false) {
+                      bool rendezvousOnly = false,
+                      bool forceEos = false) {
     if (!preflightOnlineArtifacts(s, con, s.recordNetplay)) return 1;
     retireRetainedSpectatorService();
-    QLOG("[host-auto] starting port=%u autopunchRelay=%s:%u",
+    if (forceEos && !qnet::eos::isAvailable()) {
+        return fail(con, "EOS P2P relay unavailable",
+                    "This build or folder does not have EOSSDK-Win32-Shipping.dll.");
+    }
+    QLOG("[host-auto] starting port=%u autopunchRelay=%s:%u eosAvailable=%d forceEos=%d",
          s.port, qnet::autopunch::kRelayHost,
-         static_cast<unsigned>(qnet::autopunch::kRelayPort));
+         static_cast<unsigned>(qnet::autopunch::kRelayPort),
+         qnet::eos::isAvailable() ? 1 : 0, forceEos ? 1 : 0);
     if (!netInit()) return fail(con, "Netplay could not start", networkUnavailableMessage());
     qclient::public_ip::refresh();
 
@@ -9594,7 +9707,7 @@ int runAutomaticHost(Settings& s, qui::Console* con, int flagDelay = -1,
     auto control = std::make_shared<HostControlEndpoint>();
     std::string controlError;
     const bool controlAvailable = control->open(s.port, controlError);
-    const bool directListener = !forceRelay && controlAvailable;
+    const bool directListener = !forceRelay && !forceEos && controlAvailable;
     if (directListener) {
         startHostControlPortMapping(hostControlPortMap, s.port);
     }
@@ -9605,15 +9718,23 @@ int runAutomaticHost(Settings& s, qui::Console* con, int flagDelay = -1,
              controlError.c_str());
         info(con, "Could not open the control port: " + controlError
                   + " Trying automatic relay hosting...");
-        if (serving.available) {
-            serving.available = false;
-            serving.unavailableReason =
-                "the spectator admission endpoint could not bind";
-            spectatorUdp.close();
-            QLOG("[host-auto] spectator service withdrawn because its "
-                 "control endpoint is unavailable");
+        if (qnet::eos::isAvailable()) {
+            if (serving.available) {
+                QLOG("[host-auto] direct control port unavailable; keeping "
+                     "local spectator UDP %u for EOS spectator relay",
+                     static_cast<unsigned>(serving.port));
+            }
+        } else {
+            if (serving.available) {
+                serving.available = false;
+                serving.unavailableReason =
+                    "the spectator admission endpoint could not bind";
+                spectatorUdp.close();
+                QLOG("[host-auto] spectator service withdrawn because its "
+                     "control endpoint is unavailable");
+            }
+            control.reset();
         }
-        control.reset();
     } else {
         if (serving.available) {
             std::string bridgeWarning;
@@ -9646,7 +9767,7 @@ int runAutomaticHost(Settings& s, qui::Console* con, int flagDelay = -1,
     if (!relayConfigured) {
         QLOG("[host-auto] %s", relaySettingError.c_str());
         info(con, relaySettingError + "; direct hosting remains active.");
-        if (!directListener)
+        if (!directListener && !qnet::eos::isAvailable())
             return fail(con, "No usable hosting route",
                         "The control port could not be opened and the relay "
                         "setting is invalid.");
@@ -9665,6 +9786,36 @@ int runAutomaticHost(Settings& s, qui::Console* con, int flagDelay = -1,
     std::string advertisedText;
     std::string copyNotice;
     uint64_t copyNoticeUntilUs = 0;
+
+    qnet::eos::EosHostDoor eosDoor;
+    bool eosDoorOpened = false;
+    std::string eosLobbyId;
+    const auto tryOpenEosDoor = [&](const std::string& lobbyId) {
+        if (eosDoorOpened || lobbyId.empty() || !qnet::eos::isAvailable())
+            return;
+        std::string eosErr;
+        if (eosDoor.open(lobbyId, eosErr)) {
+            eosDoorOpened = true;
+            eosLobbyId = lobbyId;
+            QLOG("[host-auto] eos-door opening lobby=%s", eosLobbyId.c_str());
+        } else {
+            QLOG("[host-auto] eos-door unavailable: %s", eosErr.c_str());
+        }
+    };
+    const auto tryOpenEosSpecDoor = [&](const std::string& lobbyId) {
+        if (!control || !serving.available || lobbyId.empty()
+            || !qnet::eos::isAvailable())
+            return;
+        (void)control->openEosSpectatorDoor(lobbyId);
+    };
+    const std::string eosOverride = qnet::eos::lobbyIdOverride();
+    const std::string eosSpecOverride = qnet::eos::spectatorLobbyIdOverride();
+    if (forceEos && !eosOverride.empty()) {
+        tryOpenEosDoor(eosOverride);
+    }
+    if (forceEos && !eosSpecOverride.empty()) {
+        tryOpenEosSpecDoor(eosSpecOverride);
+    }
 
     if (con) con->clear();
     info(con, "Hosting on UDP " + std::to_string(s.port)
@@ -9689,6 +9840,14 @@ int runAutomaticHost(Settings& s, qui::Console* con, int flagDelay = -1,
                 if (pairBegun) relayCtrl.close();
                 pairBegun = false;
                 nextRelayAttemptUs = 0;
+                if (eosDoorOpened && eosOverride.empty()) {
+                    eosDoor.close();
+                    eosDoorOpened = false;
+                    eosLobbyId.clear();
+                }
+                if (control && eosSpecOverride.empty()) {
+                    control->closeEosSpectatorDoor();
+                }
             }
         }
         if (advertisedText.empty() && !lookupFailureReported
@@ -9702,6 +9861,8 @@ int runAutomaticHost(Settings& s, qui::Console* con, int flagDelay = -1,
                 info(con, "Press C to copy ip:port; Esc cancels hosting.");
                 QLOG("[host-auto] advertised=%s",
                      advertisedText.c_str());
+                tryOpenEosDoor(qnet::eos::effectiveLobbyId(advertised));
+                tryOpenEosSpecDoor(qnet::eos::effectiveSpectatorLobbyId(advertised));
                 if (relayConfigured
                     && automaticRelayOptions(
                         s, advertised, relayOptions, relaySettingError)) {
@@ -9740,6 +9901,8 @@ int runAutomaticHost(Settings& s, qui::Console* con, int flagDelay = -1,
                              "Press C to copy ip:port; Esc cancels hosting.");
                         QLOG("[host-auto] advertised=%s source=relay-observed",
                              advertisedText.c_str());
+                        tryOpenEosDoor(qnet::eos::effectiveLobbyId(advertised));
+                        tryOpenEosSpecDoor(qnet::eos::effectiveSpectatorLobbyId(advertised));
                         if (automaticRelayOptions(s, advertised, relayOptions,
                                                   relaySettingError)) {
                             roomReady = true;
@@ -9757,7 +9920,7 @@ int runAutomaticHost(Settings& s, qui::Console* con, int flagDelay = -1,
                                   "address: " + observeError);
                     }
                 }
-                if (!directListener && !roomReady)
+                if (!directListener && !roomReady && !eosDoorOpened)
                     return fail(con, "No usable hosting route",
                                 "The control port could not be opened, the "
                                 "relay could not report this host's observed "
@@ -9795,6 +9958,10 @@ int runAutomaticHost(Settings& s, qui::Console* con, int flagDelay = -1,
             const qnet::relay::PairPoll result =
                 pair.poll(relayCtrlConn, 0, &pairError);
             if (result == qnet::relay::PairPoll::Ready) {
+                if (eosDoorOpened) {
+                    eosDoor.close();
+                    eosDoorOpened = false;
+                }
                 RelayRuntime runtime{};
                 runtime.pair = pair.result();
                 runtime.forceRelay = relayOptions.forceRelay;
@@ -9816,6 +9983,8 @@ int runAutomaticHost(Settings& s, qui::Console* con, int flagDelay = -1,
                 pairBegun = false;
                 nextRelayAttemptUs = nowUs() + 250000ull;
                 waitStartUs = nowUs();
+                if (!eosDoorOpened && !eosLobbyId.empty())
+                    tryOpenEosDoor(eosLobbyId);
                 continue;
             }
             if (result == qnet::relay::PairPoll::Rejected
@@ -9846,6 +10015,49 @@ int runAutomaticHost(Settings& s, qui::Console* con, int flagDelay = -1,
         } else {
             Sleep(50);
         }
+        if (eosDoorOpened) {
+            std::unique_ptr<qnet::eos::EosSession> eosSession =
+                eosDoor.acceptOne();
+            if (eosSession != nullptr) {
+                if (directLink != nullptr) {
+                    directLink->close();
+                    control->listener.release(directLink);
+                    directLink = nullptr;
+                }
+                if (pairBegun) {
+                    relayCtrl.close();
+                    pairBegun = false;
+                }
+                eosDoor.close();
+                eosDoorOpened = false;
+                const Endpoint bridgeEp = eosSession->bridgeEndpoint();
+                QLOG("[host-auto] selected EOS P2P peer lobby=%s "
+                     "connectionType=%s bridge=%s gamePort=%u",
+                     eosSession->lobbyId().c_str(),
+                     eosSession->connectionTypeName(),
+                     bridgeEp.str().c_str(),
+                     static_cast<unsigned>(eosSession->gameSocket().boundPort()));
+                info(con, std::string("Opponent connected via EOS P2P (")
+                          + eosSession->connectionTypeName() + "); negotiating...");
+                refreshSpectatorPortMapping(spectatorPortMap, serving);
+                const HostAttempt result = hostNegotiate(
+                    s, con, eosSession->controlLink(), bridgeEp,
+                    eosSession->gameSocket(), spectatorUdp, serving,
+                    flagDelay, flagRollback, hiddenDesktop, nullptr,
+                    rendezvousOnly, control, advertisedText, &bridgeEp, {},
+                    false, {}, eosSession->connectionTypeName());
+                if (result == HostAttempt::Launched
+                    || result == HostAttempt::Quit)
+                    return 0;
+                if (result == HostAttempt::Failed) return 1;
+                eosSession.reset();
+                nextRelayAttemptUs = 0;
+                waitStartUs = nowUs();
+                if (!eosLobbyId.empty()) tryOpenEosDoor(eosLobbyId);
+                continue;
+            }
+        }
+
         if (directLink != nullptr) {
             if (pairBegun) {
                 QLOG("[host-auto] direct control won before relay acceptance; "
@@ -9853,16 +10065,27 @@ int runAutomaticHost(Settings& s, qui::Console* con, int flagDelay = -1,
                 relayCtrl.close();
                 pairBegun = false;
             }
-            info(con, "Direct client connected from " + clientEp.str()
-                      + "; negotiating...");
-            QLOG("[host-auto] selected direct control candidate=%s",
+            QLOG("[host-auto] probing direct control candidate=%s",
                  clientEp.str().c_str());
             refreshSpectatorPortMapping(spectatorPortMap, serving);
+            // keep the EOS lobby open until direct proves two-way (one-way hellos timeout after 5s)
             const HostAttempt result = hostNegotiate(
                 s, con, *directLink, clientEp, control->socket,
                 spectatorUdp, serving, flagDelay, flagRollback,
                 hiddenDesktop, nullptr, rendezvousOnly, control,
-                advertisedText);
+                advertisedText, nullptr,
+                [&]() {
+                    if (eosDoorOpened) {
+                        QLOG("[host-auto] direct two-way handshake confirmed; "
+                             "closing waiting EOS lobby=%s",
+                             eosLobbyId.c_str());
+                        eosDoor.close();
+                        eosDoorOpened = false;
+                    }
+                },
+                true,
+                [&]() { return eosDoorOpened && eosDoor.hasPending(); },
+                nullptr);
             if (result == HostAttempt::Launched
                 || result == HostAttempt::Quit)
                 return 0;
@@ -9871,6 +10094,8 @@ int runAutomaticHost(Settings& s, qui::Console* con, int flagDelay = -1,
             control->backToLobby();
             nextRelayAttemptUs = 0;
             waitStartUs = nowUs();
+            if (!eosDoorOpened && !eosLobbyId.empty())
+                tryOpenEosDoor(eosLobbyId);
             continue;
         }
 
@@ -9908,6 +10133,12 @@ int runAutomaticHost(Settings& s, qui::Console* con, int flagDelay = -1,
             if (roomReady && relayConfigured)
                 routes += pairBegun ? " | relay fallback ready"
                                     : " | relay fallback retrying";
+            if (eosDoor.isReady())
+                routes += " | EOS relay ready";
+            else if (eosDoorOpened && !eosDoor.hasFailed())
+                routes += " | EOS relay connecting";
+            else if (eosDoor.hasFailed())
+                routes += " | EOS relay unavailable";
             rows.push_back({ { "  " + routes, qui::Tone::Dim } });
             if (directListener) {
                 const qnet::portmap::MappingStatus hostMap =
@@ -9980,21 +10211,27 @@ int runSpectator(const Settings& s, uint32_t sessionId,
                       SpectatorRouteForce::Auto,
                   bool topologyOptIn = false,
                   bool joinLatest = false,
-                  bool hostControlViaRelay = false);
+                  bool hostControlViaRelay = false,
+                  std::unique_ptr<qnet::eos::EosSession> eosSession = {},
+                  bool forceEos = false);
 
 int runJoin(Settings& s, qui::Console* con, bool hiddenDesktop = false,
              const RelayOptions* relayOptions = nullptr,
              const RelayOptions* automaticFallback = nullptr,
-             bool rendezvousOnly = false) {
+             bool rendezvousOnly = false,
+             qnet::eos::EosSession* eosSession = nullptr,
+             bool allowEosFallback = false) {
     if (!preflightOnlineArtifacts(s, con, s.recordNetplay)) return 1;
-    QLOG("[join] connecting to %s:%u (v%u relay=%d)",
+    const bool useEos = eosSession != nullptr;
+    QLOG("[join] connecting to %s:%u (v%u relay=%d eos=%d)",
          s.joinIp.c_str(), s.joinPort, kProtocolVersion,
-         relayOptions && relayOptions->enabled ? 1 : 0);
+         relayOptions && relayOptions->enabled ? 1 : 0,
+         useEos ? 1 : 0);
     if (!netInit()) return fail(con, "Netplay could not start", networkUnavailableMessage());
 
-    const bool directJoin = !(relayOptions && relayOptions->enabled);
+    const bool directJoin = !useEos && !(relayOptions && relayOptions->enabled);
     UdpSock udp;
-    if (!directJoin) {
+    if (!useEos && !directJoin) {
         if (!udp.open(0))
             return fail(con, "Netplay could not start",
                         "The caster could not open the network connection it "
@@ -10007,7 +10244,47 @@ int runJoin(Settings& s, qui::Console* con, bool hiddenDesktop = false,
     qnet::UdpControlLink udpCtrl;
     ControlLink* controlLink = nullptr;
     RelayRuntime relay{};
-    if (relayOptions && relayOptions->enabled) {
+    const auto keepEosWaiting = [con]() {
+        return con != nullptr ? con->pollKey(0) != VK_ESCAPE
+                              : !escPressedFocused();
+    };
+    const auto fallbackToEos = [&](const char* stage,
+                                   const std::string& reason,
+                                   const std::string& priorError) -> int {
+        const std::string ov = qnet::eos::lobbyIdOverride();
+        std::string eosLobbyId = ov;
+        if (eosLobbyId.empty()) {
+            Endpoint advertised{};
+            if (!Endpoint::parse(s.joinIp, s.joinPort, advertised)) {
+                return fail(con, "Cannot reach " + s.joinIp + ":"
+                            + std::to_string(s.joinPort), priorError);
+            }
+            eosLobbyId = qnet::eos::effectiveLobbyId(advertised);
+        }
+        QLOG("[join-auto] direct failed at stage=%s (%s); falling back to "
+             "EOS P2P lobby=%s",
+             stage, reason.c_str(), eosLobbyId.c_str());
+        info(con, "Direct connection failed; connecting via EOS P2P relay...");
+        std::string eosErr;
+        std::unique_ptr<qnet::eos::EosSession> joined =
+            qnet::eos::joinLobby(eosLobbyId, 25000, keepEosWaiting, eosErr);
+        if (!joined) {
+            if (eosErr == "Cancelled")
+                return fail(con, "Cancelled",
+                            "You cancelled while connecting via EOS P2P relay.",
+                            0, {}, false);
+            return fail(con, "Cannot reach " + s.joinIp + ":"
+                        + std::to_string(s.joinPort),
+                        priorError + "\nEOS P2P relay also failed: " + eosErr);
+        }
+        return runJoin(s, con, hiddenDesktop, nullptr, nullptr,
+                       rendezvousOnly, joined.get(), false);
+    };
+    if (useEos) {
+        info(con, std::string("Connected via EOS P2P (")
+                  + eosSession->connectionTypeName() + "). Negotiating...");
+        controlLink = &eosSession->controlLink();
+    } else if (relayOptions && relayOptions->enabled) {
         info(con, "Connecting outward to relay "
                   + relayOptions->server.str() + " room "
                   + qnet::relay::formatRoomId(relayOptions->room) + " ...");
@@ -10023,10 +10300,17 @@ int runJoin(Settings& s, qui::Console* con, bool hiddenDesktop = false,
                 relayOptions->automaticAlias
                 && relayError.find("room not found") != std::string::npos
                 && nowUs() < retryDeadlineUs;
-            if (!hostNotRegistered)
+            if (!hostNotRegistered) {
+                if (allowEosFallback && qnet::eos::isAvailable()) {
+                    relayCtrl.close();
+                    return fallbackToEos(
+                        "relay-pair", relayError,
+                        relayRoomFailureText(relayError, false));
+                }
                 return fail(con, "Relay room failed",
                             relayRoomFailureText(relayError, false),
                             relayCtrl.lastError());
+            }
             if (!waitingReported) {
                 info(con, "Waiting for the host's automatic relay "
                           "registration...");
@@ -10051,17 +10335,22 @@ int runJoin(Settings& s, qui::Console* con, bool hiddenDesktop = false,
             return fail(con, "Could not join",
                         "The caster could not open the network connection it "
                         "needs to reach the host.", joinControl.lastError());
+        constexpr int kDialWithEosFallbackMs = 10000;
         constexpr int kDialWithFallbackMs = 15000;
         constexpr int kDialOnlyRouteMs = 20000;
-        const int dialBudgetMs =
-            (automaticFallback && automaticFallback->enabled)
-                ? kDialWithFallbackMs : kDialOnlyRouteMs;
+        const bool hasLegacyFallback =
+            automaticFallback && automaticFallback->enabled;
+        const bool hasEosFallback =
+            allowEosFallback && qnet::eos::isAvailable();
+        const int dialBudgetMs = hasLegacyFallback
+            ? kDialWithFallbackMs
+            : (hasEosFallback ? kDialWithEosFallbackMs : kDialOnlyRouteMs);
         if (!dialHostControl(joinControl, advertised, udpCtrl, con,
                              dialBudgetMs,
                              dialError)) {
             const int e = 0;
             std::string why = dialError;
-            if (automaticFallback && automaticFallback->enabled) {
+            if (hasLegacyFallback) {
                 QLOG("[join] direct control dial failed err=%d (%s); "
                      "automatic relay "
                      "fallback room=%s",
@@ -10079,6 +10368,10 @@ int runJoin(Settings& s, qui::Console* con, bool hiddenDesktop = false,
                 return runJoin(s, con, hiddenDesktop, automaticFallback,
                                nullptr, rendezvousOnly);
             }
+            if (hasEosFallback && why != "Cancelled") {
+                joinControl.close();
+                return fallbackToEos("control-dial", why, why);
+            }
             return fail(con, "Cannot reach " + s.joinIp + ":"
                         + std::to_string(s.joinPort), why, e);
         }
@@ -10086,7 +10379,9 @@ int runJoin(Settings& s, qui::Console* con, bool hiddenDesktop = false,
         info(con, "Connected. Negotiating...");
     }
     ControlLink& ctrl = *controlLink;
-    UdpSock& activeUdp = directJoin ? joinControl : udp;
+    UdpSock& activeUdp = useEos
+        ? eosSession->gameSocket()
+        : (directJoin ? joinControl : udp);
     SharedUdpContext sharedUdp{};
     struct SharedJoinerSinkGuard {
         qnet::UdpControlLink* link = nullptr;
@@ -10161,8 +10456,10 @@ int runJoin(Settings& s, qui::Console* con, bool hiddenDesktop = false,
         };
 
     // the host may still wait 20 s for someone who vanished: giving up sooner fails just before it is free again
-    const int hostAnswerMs =
-        automaticFallback && automaticFallback->enabled ? 5000 : 25000;
+    const bool hasAnyFallback =
+        (automaticFallback && automaticFallback->enabled)
+        || (allowEosFallback && !useEos && qnet::eos::isAvailable());
+    const int hostAnswerMs = hasAnyFallback ? 5000 : 25000;
     switch (pumpRecv(ctrl, ctx, MSG_VERSION_CONFIG, hostAnswerMs, rx,
                      &remoteErr)) {
         case Pump::Got: break;
@@ -10170,6 +10467,13 @@ int runJoin(Settings& s, qui::Console* con, bool hiddenDesktop = false,
             if (retryAutomaticRelay("version", "no version from host"))
                 return runJoin(s, con, hiddenDesktop, automaticFallback,
                                nullptr, rendezvousOnly);
+            if (directJoin && allowEosFallback && qnet::eos::isAvailable()) {
+                ctrl.closeGraceful();
+                joinControl.close();
+                return fallbackToEos(
+                    "version", "no version from host",
+                    "The host can be reached but did not answer.");
+            }
             return fail(con, "Couldn't connect",
                         "The host can be reached but did not answer. They may "
                         "be busy with another player - try again in a moment.");
@@ -10177,12 +10481,26 @@ int runJoin(Settings& s, qui::Console* con, bool hiddenDesktop = false,
             if (retryAutomaticRelay("version", "host disconnected"))
                 return runJoin(s, con, hiddenDesktop, automaticFallback,
                                nullptr, rendezvousOnly);
+            if (directJoin && allowEosFallback && qnet::eos::isAvailable()) {
+                ctrl.closeGraceful();
+                joinControl.close();
+                return fallbackToEos(
+                    "version", "host disconnected",
+                    "Host disconnected during version exchange");
+            }
             return fail(con, "Couldn't connect", "Host disconnected during version exchange");
         case Pump::RemoteError: return fail(con, "Host error", remoteErr);
         default:
             if (retryAutomaticRelay("version", "control socket error"))
                 return runJoin(s, con, hiddenDesktop, automaticFallback,
                                nullptr, rendezvousOnly);
+            if (directJoin && allowEosFallback && qnet::eos::isAvailable()) {
+                ctrl.closeGraceful();
+                joinControl.close();
+                return fallbackToEos(
+                    "version", "control socket error",
+                    "The connection to the host failed.");
+            }
             return fail(con, "Couldn't connect",
                         "The connection to the host failed.", ctrl.lastError());
     }
@@ -10529,7 +10847,15 @@ int runJoin(Settings& s, qui::Console* con, bool hiddenDesktop = false,
     uint8_t committedRouteId = kCommittedRouteId;
     std::string udpError;
     bool rendezvousOk = false;
-    if (relayOptions && relayOptions->enabled) {
+    if (useEos) {
+        routeKind = ROUTE_RELAY;
+        committedLabel = static_cast<uint8_t>(qnet::RouteLabel::Relay);
+        info(con, std::string("Setting up the game connection via EOS P2P (")
+                  + eosSession->connectionTypeName() + ")...");
+        rendezvousOk = clientUdpRendezvous(
+            activeUdp, eosSession->bridgeEndpoint(), np, lockedPeer,
+            udpError, &probeService, committedLabel, nullptr, nullptr);
+    } else if (relayOptions && relayOptions->enabled) {
         info(con, "Setting up the game connection (direct punch + relay probes)...");
         rendezvousOk = clientRelayUdpRendezvous(
             activeUdp, relay, np, lockedPeer, routeKind, udpError, &probeService,
@@ -10658,7 +10984,7 @@ int runJoin(Settings& s, qui::Console* con, bool hiddenDesktop = false,
         std::snprintf(et.text, sizeof(et.text), "%.119s", udpError.c_str());
         ctrl.sendMsg(MSG_ERROR_TEXT, &et, sizeof(et));
         ctrl.closeGraceful();
-        if (!relayOptions && automaticFallback
+        if (!relayOptions && !useEos && automaticFallback
             && automaticFallback->enabled) {
             QLOG("[join] direct UDP failed (%s); automatic relay fallback "
                  "room=%s",
@@ -10675,6 +11001,10 @@ int runJoin(Settings& s, qui::Console* con, bool hiddenDesktop = false,
             udp.close();
             return runJoin(s, con, hiddenDesktop, automaticFallback,
                            nullptr, rendezvousOnly);
+        }
+        if (directJoin && allowEosFallback && qnet::eos::isAvailable()) {
+            joinControl.close();
+            return fallbackToEos("udp-rendezvous", udpError, udpError);
         }
         return fail(con, "Couldn't establish the game connection", udpError);
     }
@@ -10900,8 +11230,11 @@ int runJoin(Settings& s, qui::Console* con, bool hiddenDesktop = false,
          confirmed.clientTuning.delay, confirmed.clientTuning.rollback,
          np.hostPlayer, lockedPeer.ipv4, lockedPeer.port,
          routeText(confirmed.routeKind));
+    const std::string readyRouteLabel = useEos
+        ? (std::string("EOS ") + eosSession->connectionTypeName())
+        : std::string(routeText(confirmed.routeKind));
     info(con, std::string("Connection ready (")
-              + routeText(confirmed.routeKind) + ") - your delay "
+              + readyRouteLabel + ") - your delay "
               + std::to_string(confirmed.clientTuning.delay)
               + " | rollback "
               + std::to_string(confirmed.clientTuning.rollback)
@@ -11018,16 +11351,52 @@ int runJoin(Settings& s, qui::Console* con, bool hiddenDesktop = false,
 int runAutomaticJoin(Settings& s, qui::Console* con,
                       bool hiddenDesktop = false,
                       bool forceRelay = false,
-                      bool rendezvousOnly = false) {
+                      bool rendezvousOnly = false,
+                      bool forceEos = false) {
+    if (forceEos) {
+        if (!qnet::eos::isAvailable()) {
+            return fail(con, "EOS P2P relay unavailable",
+                        "This build or folder does not have EOSSDK-Win32-Shipping.dll.");
+        }
+        std::string eosLobbyId = qnet::eos::lobbyIdOverride();
+        if (eosLobbyId.empty()) {
+            Endpoint advertisedHost{};
+            if (!Endpoint::parse(s.joinIp, s.joinPort, advertisedHost)) {
+                return fail(con, "Cannot reach " + s.joinIp + ":"
+                            + std::to_string(s.joinPort),
+                            "That is not a usable address.");
+            }
+            eosLobbyId = qnet::eos::effectiveLobbyId(advertisedHost);
+        }
+        QLOG("[join-auto] diagnostic --force-eos lobby=%s", eosLobbyId.c_str());
+        info(con, "Diagnostic forced-EOS mode; connecting via EOS P2P relay...");
+        const auto keepWaiting = [con]() {
+            return con != nullptr ? con->pollKey(0) != VK_ESCAPE
+                                  : !escPressedFocused();
+        };
+        std::string eosErr;
+        std::unique_ptr<qnet::eos::EosSession> joined =
+            qnet::eos::joinLobby(eosLobbyId, 25000, keepWaiting, eosErr);
+        if (!joined) {
+            return fail(con, "EOS P2P join failed", eosErr);
+        }
+        return runJoin(s, con, hiddenDesktop, nullptr, nullptr,
+                       rendezvousOnly, joined.get(), false);
+    }
     Endpoint advertisedHost;
     RelayOptions fallback{};
     std::string relayError;
+    const bool eosReady = qnet::eos::isAvailable();
     if (!Endpoint::parse(s.joinIp, s.joinPort, advertisedHost)
         || !automaticRelayOptions(
             s, advertisedHost, fallback, relayError)) {
-        info(con, relayError + "; trying direct only.");
+        if (eosReady) {
+            info(con, "Trying direct first; AutoPunch and EOS P2P relay fallback are automatic.");
+        } else {
+            info(con, relayError + "; trying direct only.");
+        }
         return runJoin(s, con, hiddenDesktop, nullptr, nullptr,
-                       rendezvousOnly);
+                       rendezvousOnly, nullptr, eosReady);
     }
     QLOG("[join-auto] target=%s relay=%s room=%s",
          advertisedHost.str().c_str(), fallback.server.str().c_str(),
@@ -11037,11 +11406,13 @@ int runAutomaticJoin(Settings& s, qui::Console* con,
         info(con, "Diagnostic forced-relay mode; skipping the direct "
                   "control attempt.");
         return runJoin(s, con, hiddenDesktop, &fallback, nullptr,
-                       rendezvousOnly);
+                       rendezvousOnly, nullptr, eosReady);
     }
-    info(con, "Trying direct first; AutoPunch/relay fallback is automatic.");
+    info(con, eosReady
+                  ? "Trying direct first; AutoPunch, relay, and EOS P2P fallback are automatic."
+                  : "Trying direct first; AutoPunch/relay fallback is automatic.");
     return runJoin(s, con, hiddenDesktop, nullptr, &fallback,
-                   rendezvousOnly);
+                   rendezvousOnly, nullptr, eosReady);
 }
 
 enum class SpectateQuery : uint8_t { Refused, NoAnswer, Cancelled };
@@ -11050,23 +11421,19 @@ bool queryHostSpectateInfoOnce(const std::string& ip, uint16_t port,
                                SpectateInfo& out, std::string& error,
                                ClientIntentKind requestIntent,
                                qui::Console* con, SpectateQuery& failure,
-                               const Settings* relaySettings, bool& viaRelay) {
+                               const Settings* relaySettings, bool& viaRelay,
+                               std::unique_ptr<qnet::eos::EosSession>* eosSessionOut = nullptr,
+                               bool forceEos = false) {
     constexpr int kDoorBudgetMs = 5000;
     viaRelay = false;
+    if (eosSessionOut != nullptr) eosSessionOut->reset();
     failure = SpectateQuery::Refused;
-    QLOG("[spectate-discovery] stage=start target=%s:%u timeoutMs=8000",
-         ip.c_str(), static_cast<unsigned>(port));
+    QLOG("[spectate-discovery] stage=start target=%s:%u timeoutMs=8000 forceEos=%d",
+         ip.c_str(), static_cast<unsigned>(port), forceEos ? 1 : 0);
     if (!netInit()) {
         error = networkUnavailableMessage();
         QLOG("[spectate-discovery] stage=network-init result=failed "
              "reason='%s'", error.c_str());
-        return false;
-    }
-    UdpSock probeSocket;
-    if (!probeSocket.open(0)) {
-        error = "could not open a socket to ask the host";
-        QLOG("[spectate-discovery] stage=socket-open result=failed error=%d",
-             probeSocket.lastError());
         return false;
     }
     Endpoint advertised{};
@@ -11076,49 +11443,90 @@ bool queryHostSpectateInfoOnce(const std::string& ip, uint16_t port,
              ip.c_str(), static_cast<unsigned>(port));
         return false;
     }
+    UdpSock probeSocket;
     qnet::UdpControlLink dialled;
     TcpConn doorConn;
     TcpControlLink throughDoor(doorConn);
     std::string dialError;
+    bool answered = false;
+    bool viaEos = false;
+    std::unique_ptr<qnet::eos::EosSession> eosSession;
     failure = SpectateQuery::NoAnswer;
-    const bool answered = dialHostControl(
-        probeSocket, advertised, dialled, con, 8000, dialError,
-        "spectator-discovery");
-    Endpoint relayServer{};
-    std::string relayError;
-    if (!answered && dialError != "Cancelled" && relaySettings != nullptr
-        && configuredRelayServer(*relaySettings, relayServer, relayError)) {
-        const qnet::relay::DoorKnock knock = qnet::relay::knockAtHostDoor(
-            relayServer, advertised, kDoorBudgetMs,
-            [con] {
-                return con != nullptr ? con->pollKey(0) != VK_ESCAPE
-                                      : !escPressedFocused();
-            },
-            doorConn, relayError);
-        QLOG("[spectate-discovery] stage=control-door result=%d relay=%s "
-             "reason='%s'",
-             static_cast<int>(knock), relayServer.str().c_str(),
-             relayError.c_str());
-        viaRelay = knock == qnet::relay::DoorKnock::Paired;
-        if (knock == qnet::relay::DoorKnock::Cancelled)
-            dialError = "Cancelled";
+    const auto keepWaiting = [con] {
+        return con != nullptr ? con->pollKey(0) != VK_ESCAPE
+                              : !escPressedFocused();
+    };
+    if (!forceEos) {
+        if (!probeSocket.open(0)) {
+            error = "could not open a socket to ask the host";
+            QLOG("[spectate-discovery] stage=socket-open result=failed error=%d",
+                 probeSocket.lastError());
+            return false;
+        }
+        answered = dialHostControl(
+            probeSocket, advertised, dialled, con, 8000, dialError,
+            "spectator-discovery");
+        Endpoint relayServer{};
+        std::string relayError;
+        if (!answered && dialError != "Cancelled" && relaySettings != nullptr
+            && configuredRelayServer(*relaySettings, relayServer, relayError)) {
+            const qnet::relay::DoorKnock knock = qnet::relay::knockAtHostDoor(
+                relayServer, advertised, kDoorBudgetMs, keepWaiting,
+                doorConn, relayError);
+            QLOG("[spectate-discovery] stage=control-door result=%d relay=%s "
+                 "reason='%s'",
+                 static_cast<int>(knock), relayServer.str().c_str(),
+                 relayError.c_str());
+            viaRelay = knock == qnet::relay::DoorKnock::Paired;
+            if (knock == qnet::relay::DoorKnock::Cancelled)
+                dialError = "Cancelled";
+        }
     }
-    if (!answered && !viaRelay) {
+    if (!answered && !viaRelay && dialError != "Cancelled"
+        && qnet::eos::isAvailable()) {
+        const std::string specLobbyId =
+            qnet::eos::effectiveSpectatorLobbyId(advertised);
+        QLOG("[spectate-auto] %s; trying EOS spectator lobby=%s",
+             forceEos ? "diagnostic --force-eos" : "direct/relay discovery failed",
+             specLobbyId.c_str());
+        info(con, forceEos
+                      ? "Diagnostic forced-EOS mode; contacting host via EOS P2P..."
+                      : "Direct connection failed; contacting host via EOS P2P relay...");
+        std::string eosErr;
+        eosSession = qnet::eos::joinSpectatorLobby(
+            specLobbyId, 25000, keepWaiting, eosErr);
+        if (eosSession) {
+            viaEos = true;
+            QLOG("[spectate-auto] EOS spectator discovery tunnel ready lobby=%s type=%s",
+                 eosSession->lobbyId().c_str(), eosSession->connectionTypeName());
+        } else if (eosErr == "Cancelled") {
+            dialError = "Cancelled";
+        } else {
+            QLOG("[spectate-auto] EOS spectator discovery failed lobby=%s reason='%s'",
+                 specLobbyId.c_str(), eosErr.c_str());
+            if (forceEos) dialError = eosErr;
+            else dialError += "\nEOS P2P relay also failed: " + eosErr;
+        }
+    }
+    if (!answered && !viaRelay && !viaEos) {
         if (dialError == "Cancelled") failure = SpectateQuery::Cancelled;
         error = "The host's caster did not answer at " + ip + ":"
               + std::to_string(port)
               + ". Check that they are still hosting on that exact port and "
                 "that UDP traffic is allowed. This spectator attempt did not "
-                "interrupt either player.";
+                "interrupt either player."
+              + (forceEos && !dialError.empty() ? "\n" + dialError : std::string());
         QLOG("[spectate-discovery] stage=control-dial result=failed "
              "target=%s:%u reason='%s' isolation=player-session-untouched",
              ip.c_str(), static_cast<unsigned>(port), dialError.c_str());
         return false;
     }
-    qnet::ControlLink& probeLink = viaRelay
-        ? static_cast<qnet::ControlLink&>(throughDoor) : dialled;
+    qnet::ControlLink& probeLink = viaEos
+        ? eosSession->controlLink()
+        : (viaRelay ? static_cast<qnet::ControlLink&>(throughDoor) : dialled);
     QLOG("[spectate-discovery] stage=control-dial result=ok peer=%s",
-         viaRelay ? "relay-door" : dialled.peer().str().c_str());
+         viaEos ? "eos-p2p"
+                : (viaRelay ? "relay-door" : dialled.peer().str().c_str()));
     PumpCtx ctx;
     ctx.lastHeardUs = nowUs();
     TcpConn::Received rx;
@@ -11193,6 +11601,9 @@ bool queryHostSpectateInfoOnce(const std::string& ip, uint16_t port,
          static_cast<unsigned>(out.presence.state),
          static_cast<unsigned>(out.presence.flags));
     probeLink.closeGraceful();
+    if (viaEos && requestIntent == INTENT_SPECTATE && eosSessionOut != nullptr) {
+        *eosSessionOut = std::move(eosSession);
+    }
     return true;
 }
 
@@ -11203,14 +11614,17 @@ bool queryHostSpectateInfo(const std::string& ip, uint16_t port,
                            SpectateQuery* failureOut = nullptr,
                            unsigned attempts = 3,
                            const Settings* relaySettings = nullptr,
-                           bool* viaRelayOut = nullptr) {
+                           bool* viaRelayOut = nullptr,
+                           std::unique_ptr<qnet::eos::EosSession>* eosSessionOut = nullptr,
+                           bool forceEos = false) {
     constexpr uint64_t kRetryWithinMs = 12000;
     const uint64_t startedMs = nowUs() / 1000ull;
     SpectateQuery failure = SpectateQuery::Refused;
     for (unsigned attempt = 1;; ++attempt) {
         bool viaRelay = false;
         if (queryHostSpectateInfoOnce(ip, port, out, error, requestIntent, con,
-                                      failure, relaySettings, viaRelay)) {
+                                      failure, relaySettings, viaRelay,
+                                      eosSessionOut, forceEos)) {
             if (viaRelayOut != nullptr) *viaRelayOut = viaRelay;
             return true;
         }
@@ -11400,7 +11814,9 @@ int runSpectator(const Settings& s, uint32_t sessionId,
                   SpectatorRouteForce routeForce,
                   const bool topologyOptIn,
                   const bool joinLatest,
-                  const bool hostControlViaRelay) {
+                  const bool hostControlViaRelay,
+                  std::unique_ptr<qnet::eos::EosSession> eosSession,
+                  const bool forceEos) {
     namespace qs = qclient::spectator;
     if (!sessionId || (spectatorCookieLow == 0 && spectatorCookieHigh == 0))
         return fail(con, "Invalid spectator access",
@@ -11527,13 +11943,84 @@ int runSpectator(const Settings& s, uint32_t sessionId,
             QLOG("[spectate] viewer identity used the last-resort RNG path");
     }
 
-    std::unique_ptr<qs::RouteIo> routeIo = qs::makeSystemRouteIo();
+    // keep eosSession declared before admissionRelease so release runs before P2P teardown
+    std::unique_ptr<qnet::eos::EosSession> activeEosSession =
+        std::move(eosSession);
+    qs::EosSpectatorTunnel eosTunnel{};
+    const auto makeEosTunnel = [&](qnet::eos::EosSession& sess) {
+        qs::EosSpectatorTunnel t{};
+        t.controlLink = &sess.controlLink();
+        t.viewerSocket = &sess.gameSocket();
+        const Endpoint br = sess.bridgeEndpoint();
+        t.bridgeEndpoint.ipv4BE = br.sa.sin_addr.s_addr;
+        t.bridgeEndpoint.port = ntohs(br.sa.sin_port);
+        t.beginControlExchange = [&sess]() {
+            return sess.beginNewControlExchange();
+        };
+        return t;
+    };
+    const auto joinSpecEos = [&](std::string& eosErr) -> bool {
+        Endpoint adv{};
+        if (!Endpoint::parse(s.joinIp, hostControlPort != 0 ? hostControlPort : s.joinPort, adv)) {
+            eosErr = "invalid spectator host address";
+            return false;
+        }
+        const std::string specLobbyId = qnet::eos::effectiveSpectatorLobbyId(adv);
+        QLOG("[spectate-auto] joining EOS spectator lobby=%s", specLobbyId.c_str());
+        activeEosSession = qnet::eos::joinSpectatorLobby(
+            specLobbyId, 25000, [&]() { return !cancelled(); }, eosErr);
+        return activeEosSession != nullptr;
+    };
+    if (!activeEosSession && forceEos) {
+        if (!qnet::eos::isAvailable())
+            return fail(con, "EOS P2P relay unavailable",
+                        "This build or folder does not have EOSSDK-Win32-Shipping.dll.");
+        info(con, "Diagnostic forced-EOS mode; connecting spectator via EOS P2P relay...");
+        std::string eosErr;
+        if (!joinSpecEos(eosErr))
+            return fail(con, "EOS P2P spectator join failed", eosErr);
+    }
+    if (activeEosSession) {
+        eosTunnel = makeEosTunnel(*activeEosSession);
+        target.directRaceMs = 3000;
+        target.allowPunch = false;
+        target.allowRelayFallback = false;
+        target.requestedRoute = SPECTATE_ROUTE_DIRECT;
+    }
+
+    std::unique_ptr<qs::RouteIo> routeIo =
+        qs::makeSystemRouteIo(activeEosSession ? &eosTunnel : nullptr);
     if (!routeIo)
         return fail(con, "Could not start spectating",
                     "The caster could not set up the connection it needs to "
                     "watch this match.");
-    const qs::SpectatePreflightResult route =
+    qs::SpectatePreflightResult route =
         qs::preflightSpectateWith(target, 30000, cancelled, *routeIo);
+    if (!activeEosSession && !route.ok
+        && route.failure != qs::PreflightFailure::Cancelled
+        && !qs::isDefinitivePreflightFailure(route.failure)
+        && routeForce == SpectatorRouteForce::Auto
+        && qnet::eos::isAvailable()) {
+        QLOG("[spectate-auto] direct/punched QSP preflight failed (failure=%u reason='%s'); "
+             "retrying via EOS P2P relay",
+             static_cast<unsigned>(route.failure), route.failureReason.c_str());
+        info(con, "Direct spectator route failed; retrying via EOS P2P relay...");
+        std::string eosErr;
+        if (joinSpecEos(eosErr)) {
+            eosTunnel = makeEosTunnel(*activeEosSession);
+            target.directRaceMs = 3000;
+            target.allowPunch = false;
+            target.allowRelayFallback = false;
+            target.controlViaRelay = false;
+            target.requestedRoute = SPECTATE_ROUTE_DIRECT;
+            routeIo = qs::makeSystemRouteIo(&eosTunnel);
+            if (routeIo) {
+                route = qs::preflightSpectateWith(target, 30000, cancelled, *routeIo);
+            }
+        } else {
+            QLOG("[spectate-auto] EOS spectator fallback failed: %s", eosErr.c_str());
+        }
+    }
     QLOG("[spectate] preflight ok=%d failure=%u inconclusive=%d route=%s "
          "fallback=%s elapsed=%ums sourceLive=%d waiting=%d detach=%d "
          "released=%d reason='%s' key=%s",
@@ -11648,7 +12135,16 @@ int runSpectator(const Settings& s, uint32_t sessionId,
     cfg.compatibilityIdentity = localCompatibility;
     cfg.spectatorCookieLow = spectatorCookieLow;
     cfg.spectatorCookieHigh = spectatorCookieHigh;
-    if (route.confirmedEndpoint.valid()) {
+    const bool eosViewerRoute = activeEosSession != nullptr;
+    if (eosViewerRoute) {
+        cfg.peerAddrBE = htonl(INADDR_LOOPBACK);
+        cfg.peerPortBE = activeEosSession->bridgeEndpoint().sa.sin_port;
+        cfg.spectatorRelayActive = 0;
+        QLOG("[spectate] EOS viewer loopback bridge=127.0.0.1:%u gamePort=%u type=%s",
+             static_cast<unsigned>(ntohs(activeEosSession->bridgeEndpoint().sa.sin_port)),
+             static_cast<unsigned>(activeEosSession->gameSocket().boundPort()),
+             activeEosSession->connectionTypeName());
+    } else if (route.confirmedEndpoint.valid()) {
         cfg.peerAddrBE = route.confirmedEndpoint.ipv4BE;
         cfg.peerPortBE = htons(route.confirmedEndpoint.port);
     } else {
@@ -11748,7 +12244,9 @@ int runSpectator(const Settings& s, uint32_t sessionId,
     }
     info(con, "Starting the spectator view (session "
               + std::to_string(sessionId) + ")...");
-    return launch(local, cfg, udp.raw(), con, INFINITE, hiddenDesktop);
+    return launch(local, cfg,
+                  eosViewerRoute ? activeEosSession->gameSocket().raw() : udp.raw(),
+                  con, INFINITE, hiddenDesktop);
 }
 
 namespace controls_ui {
@@ -14822,12 +15320,13 @@ int interactive() {
                 while (watching) {
                     SpectateInfo info{};
                     bool viaRelay = false;
+                    std::unique_ptr<qnet::eos::EosSession> specEos;
                     std::string why;
                     SpectateQuery failure = SpectateQuery::Refused;
                     if (!queryHostSpectateInfo(ip, port, info, why,
                                                INTENT_SPECTATE, &con, &failure,
                                                waitingForMatch ? 1u : 3u,
-                                               &s, &viaRelay)) {
+                                               &s, &viaRelay, &specEos)) {
                         if (failure == SpectateQuery::Cancelled) break;
                         // between two matches the host is busy for a moment: someone who chose to wait keeps waiting
                         if (!waitingForMatch
@@ -14859,7 +15358,8 @@ int interactive() {
                                      /*hostControlPort*/ port,
                                      SpectatorRouteForce::Auto,
                                      /*topologyOptIn*/ false,
-                                     /*joinLatest*/ false, viaRelay);
+                                     /*joinLatest*/ false, viaRelay,
+                                     std::move(specEos), false);
                         break;
                     }
                     if (!waitingForMatch) {
@@ -14901,6 +15401,7 @@ struct Args {
     uint8_t wireMode = qipc::MODE_OBSERVE;
     bool hiddenDesktop = false;   // --hidden-desktop / --background: don't take over the screen
     bool rendezvousOnly = false;  // process-test diagnostic: stop after authenticated route commit
+    bool forceEos = false;
     int flagDelay = -1, flagRollback = -1;   // explicit CLI values (provenance)
     SpectatorRouteForce spectatorRouteForce =
         SpectatorRouteForce::Auto;
@@ -15023,6 +15524,7 @@ bool parseArgs(int argc, char** argv, Args& a) {
         }
         else if (o == "--disable-extra-functions") a.s.disableExtraFunctions = true;
         else if (o == "--force-relay") a.relay.forceRelay = true;
+        else if (o == "--force-eos") a.forceEos = true;
         else if (o == "--spectator-route"
                  || o.rfind("--spectator-route=", 0) == 0) {
             std::string value;
@@ -15110,6 +15612,11 @@ bool parseArgs(int argc, char** argv, Args& a) {
     if ((a.relay.enabled || a.relay.roomProvided || a.relay.forceRelay)
         && a.verb != "host" && a.verb != "join") {
         std::printf("Player relay options are valid only with host or join\n");
+        return false;
+    }
+    if (a.forceEos && a.verb != "host" && a.verb != "join"
+        && a.verb != "spectate" && a.verb != "status") {
+        std::printf("--force-eos is valid only with host, join, spectate, or status\n");
         return false;
     }
     if (a.rendezvousOnly && a.verb != "host" && a.verb != "join") {
@@ -18315,6 +18822,9 @@ void usageDev() {
         "  join --relay <ip[:port]> --room <32-hex> [--force-relay]\n"
         "        outbound control pairing + direct UDP hole punch first, then\n"
         "        raw UDP relay fallback; --force-relay is a diagnostic override.\n"
+        "  host/join --force-eos\n"
+        "        diagnostic override that skips direct UDP and connects over\n"
+        "        EOS P2P relay.\n"
         "  spectate <ip[:port]>\n"
         "        use the same player address shown by the host.\n"
         "        --spectator-route auto|direct|punch|relay forces one route\n"
@@ -18534,13 +19044,14 @@ int main(int argc, char** argv) {
                       a.hiddenDesktop, &a.relay, a.rendezvousOnly)
             : runAutomaticHost(a.s, nullptr, a.flagDelay, a.flagRollback,
                                a.hiddenDesktop, a.relay.forceRelay,
-                               a.rendezvousOnly);
+                               a.rendezvousOnly, a.forceEos);
     if (a.verb == "join")
         return a.relay.enabled
             ? runJoin(a.s, nullptr, a.hiddenDesktop, &a.relay, nullptr,
                       a.rendezvousOnly)
             : runAutomaticJoin(a.s, nullptr, a.hiddenDesktop,
-                               a.relay.forceRelay, a.rendezvousOnly);
+                               a.relay.forceRelay, a.rendezvousOnly,
+                               a.forceEos);
     if (a.verb == "spectate") {
         SpectateInfo info{};
         std::string discoveryError;
@@ -18549,10 +19060,12 @@ int main(int argc, char** argv) {
             a.spectatorRouteForce == SpectatorRouteForce::Auto
             || a.spectatorRouteForce == SpectatorRouteForce::Relay;
         bool viaRelay = false;
+        std::unique_ptr<qnet::eos::EosSession> specEos;
         if (!queryHostSpectateInfo(
                 a.s.joinIp, controlPort, info, discoveryError,
                 INTENT_SPECTATE, nullptr, nullptr, 3,
-                relayAllowed ? &a.s : nullptr, &viaRelay)) {
+                relayAllowed ? &a.s : nullptr, &viaRelay,
+                &specEos, a.forceEos)) {
             return fail(nullptr, "Can't reach that spectator host",
                         discoveryError);
         }
@@ -18571,14 +19084,16 @@ int main(int argc, char** argv) {
         return runSpectator(
             a.s, info.sessionId, info.keyLow, info.keyHigh, nullptr,
             a.hiddenDesktop, controlPort, a.spectatorRouteForce,
-            a.spectatorTopologyOptIn, a.spectatorJoinLatest, viaRelay);
+            a.spectatorTopologyOptIn, a.spectatorJoinLatest, viaRelay,
+            std::move(specEos), a.forceEos);
     }
     if (a.verb == "status") {
         SpectateInfo info{};
         std::string discoveryError;
         if (!queryHostSpectateInfo(
                 a.s.joinIp, a.s.joinPort, info, discoveryError,
-                INTENT_STATUS, nullptr, nullptr, 3, &a.s)) {
+                INTENT_STATUS, nullptr, nullptr, 3, &a.s,
+                nullptr, nullptr, a.forceEos)) {
             std::fprintf(stderr, "Could not query %s:%u: %s\n",
                          a.s.joinIp.c_str(),
                          static_cast<unsigned>(a.s.joinPort),

@@ -27,7 +27,7 @@ Related pages:
 
 1. The host's game publishes confirmed records, set events and a terminal into a local pipe ([SpectatorPublisher.h](../src/game/spectator/SpectatorPublisher.h)).
 2. The host's caster sidecar spools them into an archive and runs a `SpectatorSource` that fans them out to viewers ([SpectatorSession.h](../src/spectator/SpectatorSession.h)). See [Spectator-Sidecar.md](Spectator-Sidecar.md).
-3. A viewer's caster runs a preflight that proves a route and a credential ([SpectatorRoute.h](../src/client/spectator/SpectatorRoute.h)), then launches the game and hands it the proved socket.
+3. A viewer's caster runs a preflight that proves a route and a credential ([SpectatorRoute.h](../src/client/spectator/SpectatorRoute.h)), then launches the game and hands it the proved socket. When direct UDP, AutoPunch, and any configured traffic relay cannot reach the host (or when `--force-eos` is passed), discovery, live `status`, admission, and QSP streaming automatically fall back to the host's EOS P2P spectator lobby (`q99s_<hex16>`, see [Networking and NAT](Networking-and-NAT.md#eos-p2p-relay-fallback)).
 4. The viewer's game runs a `SpectatorViewer`, which verifies the chain, buffers records and feeds them to the simulation.
 
 ## The game-side publisher

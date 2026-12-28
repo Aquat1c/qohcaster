@@ -13,7 +13,9 @@
 #include "spectator/SpectatorRelayAdapter.h"
 
 namespace qnet {
+class ControlLink;
 struct RouteCandidates;
+class UdpSock;
 }
 
 #if defined(__has_include)
@@ -291,7 +293,15 @@ public:
     virtual void relayRelease() = 0;
 };
 
-std::unique_ptr<RouteIo> makeSystemRouteIo();
+struct EosSpectatorTunnel {
+    qnet::ControlLink* controlLink = nullptr;
+    qnet::UdpSock* viewerSocket = nullptr;
+    RouteEndpoint bridgeEndpoint{};
+    std::function<bool()> beginControlExchange;
+};
+
+std::unique_ptr<RouteIo> makeSystemRouteIo(
+    const EosSpectatorTunnel* eosTunnel = nullptr);
 SpectatePreflightResult preflightSpectate(
     const SpectateTarget& target,
     unsigned timeoutMs,
