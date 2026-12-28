@@ -141,6 +141,8 @@ private:
 
 uint64_t nowUs();
 
+void keepTcpAlive(SOCKET socket, uint32_t idleMs, uint32_t intervalMs);
+
 size_t collectLocalIpv4BE(uint32_t* out, size_t cap);
 
 }

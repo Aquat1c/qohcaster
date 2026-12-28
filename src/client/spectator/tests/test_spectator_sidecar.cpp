@@ -2105,6 +2105,32 @@ QNP_TEST(sidecar_source_relay_malformed_accept_is_terminal_without_churn) {
     transport->close();
 }
 
+QNP_TEST(sidecar_source_relay_claims_its_own_room_as_the_owner) {
+    QNP_REQUIRE(qnet::netInit());
+    qnet::TcpListener listener;
+    uint16_t relayPort = 0;
+    QNP_REQUIRE(startSourceRelayListener(listener, relayPort));
+
+    std::unique_ptr<SidecarTransport> transport =
+        makeUdpSidecarTransport();
+    QNP_REQUIRE(transport != nullptr);
+    std::string warning;
+    QNP_REQUIRE(transport->open(0, warning));
+    SourceRelayConfig config = makeSourceRelayConfig(relayPort);
+    config.ownRoom = true;
+    QNP_REQUIRE(transport->configureSourceRelay(config, warning));
+
+    qnet::TcpConn server;
+    qnet::relay::SpectatorHello hello{};
+    QNP_REQUIRE(acceptSourceRelayHello(
+        *transport, listener, 35000, server, hello));
+    QNP_CHECK(hello.party == qnet::relay::SpectatorParty::Source);
+    QNP_CHECK(hello.admission == qnet::relay::SpectatorAdmission::Owner);
+    QNP_CHECK(hello.room == config.room);
+    QNP_CHECK(hello.sourceToken == config.sourceToken);
+    transport->close();
+}
+
 QNP_TEST(sidecar_source_relay_transient_retries_have_a_hard_attempt_ceiling) {
     QNP_REQUIRE(qnet::netInit());
     qnet::TcpListener listener;

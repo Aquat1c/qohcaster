@@ -4,6 +4,10 @@
 #include "SecureRandom.h"
 #include "../Log.h"
 
+#include <algorithm>
+#include <atomic>
+#include <thread>
+#include <utility>
 #include <vector>
 
 namespace qnet::relay {
@@ -179,30 +183,13 @@ bool RelayPairClient::begin(TcpConn& conn,
                             RelayRole role,
                             int connectTimeoutMs,
                             std::string* error) {
-    _begun = false;
-    _ready = false;
-    _terminal = false;
-    _terminalOutcome = PairPoll::Error;
-    _lastStatus = WelcomeStatus::Rejected;
-    _result = {};
-    _error.clear();
-    publishError({}, error);
-
+    restart(error);
     if (!isValidId(room)) {
         fail(PairPoll::Error, "relay room id is invalid", error);
         return false;
     }
     if (!isValidDomain(domain) || !isValidRole(role)) {
         fail(PairPoll::Error, "relay lane domain or role is invalid", error);
-        return false;
-    }
-    if (!validSocketEndpoint(relayEndpoint)) {
-        fail(PairPoll::Error, "relay endpoint must be a numeric IPv4 address and non-zero port",
-             error);
-        return false;
-    }
-    if (connectTimeoutMs < 0) {
-        fail(PairPoll::Error, "relay connect timeout cannot be negative", error);
         return false;
     }
 
@@ -213,6 +200,63 @@ bool RelayPairClient::begin(TcpConn& conn,
     std::vector<uint8_t> encoded;
     if (!encodeHello(hello, encoded)) {
         fail(PairPoll::Error, "failed to encode relay Hello", error);
+        return false;
+    }
+    return sendHello(conn, relayEndpoint, hello, encoded, connectTimeoutMs,
+                     error);
+}
+
+bool RelayPairClient::beginDoor(TcpConn& conn,
+                                const Endpoint& relayEndpoint,
+                                const Endpoint& host,
+                                RelayRole role,
+                                int connectTimeoutMs,
+                                std::string* error) {
+    restart(error);
+    Hello hello{};
+    hello.role = role;
+    if (!generateRoomId(hello.room, error)) {
+        fail(PairPoll::Error, "no random tag for the relay door", error);
+        return false;
+    }
+    DoorHello door{};
+    door.tag = hello.room;
+    door.role = role;
+    door.host.ipv4 = host.sa.sin_addr.s_addr;
+    door.host.port = ntohs(host.sa.sin_port);
+    std::vector<uint8_t> encoded;
+    if (!encodeDoorHello(door, encoded)) {
+        fail(PairPoll::Error, "the host address cannot be asked for", error);
+        return false;
+    }
+    return sendHello(conn, relayEndpoint, hello, encoded, connectTimeoutMs,
+                     error);
+}
+
+void RelayPairClient::restart(std::string* error) {
+    _begun = false;
+    _ready = false;
+    _terminal = false;
+    _terminalOutcome = PairPoll::Error;
+    _lastStatus = WelcomeStatus::Rejected;
+    _result = {};
+    _error.clear();
+    publishError({}, error);
+}
+
+bool RelayPairClient::sendHello(TcpConn& conn,
+                                const Endpoint& relayEndpoint,
+                                const Hello& hello,
+                                const std::vector<uint8_t>& encoded,
+                                int connectTimeoutMs,
+                                std::string* error) {
+    if (!validSocketEndpoint(relayEndpoint)) {
+        fail(PairPoll::Error, "relay endpoint must be a numeric IPv4 address and non-zero port",
+             error);
+        return false;
+    }
+    if (connectTimeoutMs < 0) {
+        fail(PairPoll::Error, "relay connect timeout cannot be negative", error);
         return false;
     }
 
@@ -231,9 +275,9 @@ bool RelayPairClient::begin(TcpConn& conn,
         return false;
     }
 
-    _result.room = room;
-    _result.domain = domain;
-    _result.role = role;
+    _result.room = hello.room;
+    _result.domain = hello.domain;
+    _result.role = hello.role;
     _result.relayEndpoint = relayEndpoint;
     _begun = true;
     return true;
@@ -334,10 +378,176 @@ PairPoll RelayPairClient::poll(TcpConn& conn, int timeoutMs,
     return PairPoll::Ready;
 }
 
+struct HostDoor::Attempt {
+    std::atomic<bool> connected{false};
+    bool ok = false;
+    TcpConn conn;
+    RelayPairClient pair;
+    std::string error;
+};
+
+namespace {
+
+constexpr int kDoorConnectTimeoutMs = 3000;
+constexpr uint64_t kDoorAnswerTimeoutMs = 5000;
+constexpr uint64_t kDoorFirstRetryMs = 250;
+constexpr uint64_t kDoorLastRetryMs = 30000;
+constexpr uint64_t kDoorRefusedRetryMs = 60000;
+constexpr uint32_t kDoorKeepAliveIdleMs = 10000;
+constexpr uint32_t kDoorKeepAliveIntervalMs = 2000;
+constexpr uint64_t kDoorNotHomeMs = 2500;
+constexpr DWORD kDoorKnockPauseMs = 300;
+
+}
+
+void HostDoor::configure(const Endpoint& relay, const Endpoint& host) {
+    if (relay == _relay && host == _host) return;
+    setOpen(false);
+    _relay = relay;
+    _host = host;
+    _configured = validSocketEndpoint(relay) && validSocketEndpoint(host);
+}
+
+void HostDoor::setOpen(bool open) {
+    if (open == _open) return;
+    _open = open;
+    _waiting = false;
+    _attempt.reset();
+    _visitor.close();
+    _nextAttemptMs = 0;
+    _backoffMs = kDoorFirstRetryMs;
+}
+
+void HostDoor::retryLater(uint64_t nowMs, bool refused,
+                          const std::string& why) {
+    const uint64_t delayMs = refused ? kDoorRefusedRetryMs : _backoffMs;
+    QLOG("[relay-door] not open (%s); next try in %llu ms", why.c_str(),
+         static_cast<unsigned long long>(delayMs));
+    _attempt.reset();
+    _waiting = false;
+    _nextAttemptMs = nowMs + delayMs;
+    _backoffMs = (std::min)(_backoffMs * 2u, kDoorLastRetryMs);
+}
+
+void HostDoor::service(uint64_t nowMs) {
+    if (!_open || !_configured || _visitor.isOpen()) return;
+    if (_attempt == nullptr) {
+        if (nowMs < _nextAttemptMs) return;
+        auto attempt = std::make_shared<Attempt>();
+        try {
+            std::thread([attempt, relay = _relay, host = _host] {
+                attempt->ok = attempt->pair.beginDoor(
+                    attempt->conn, relay, host, RelayRole::Host,
+                    kDoorConnectTimeoutMs, &attempt->error);
+                attempt->connected.store(true, std::memory_order_release);
+            }).detach();
+        } catch (...) {
+            retryLater(nowMs, false, "no thread for the relay connection");
+            return;
+        }
+        _attempt = std::move(attempt);
+        _answerDeadlineMs = 0;
+        return;
+    }
+    if (!_attempt->connected.load(std::memory_order_acquire)) return;
+    if (!_attempt->ok) {
+        retryLater(nowMs, false, _attempt->error);
+        return;
+    }
+    if (_answerDeadlineMs == 0) {
+        _answerDeadlineMs = nowMs + kDoorAnswerTimeoutMs;
+        keepTcpAlive(_attempt->conn.raw(), kDoorKeepAliveIdleMs,
+                     kDoorKeepAliveIntervalMs);
+    }
+
+    switch (_attempt->pair.poll(_attempt->conn, 0)) {
+    case PairPoll::Waiting:
+        if (_attempt->pair.lastStatus() == WelcomeStatus::Waiting) {
+            if (!_waiting) {
+                QLOG("[relay-door] viewers can now ask for %s at the relay",
+                     _host.str().c_str());
+            }
+            _waiting = true;
+            _backoffMs = kDoorFirstRetryMs;
+        } else if (nowMs >= _answerDeadlineMs) {
+            retryLater(nowMs, false, "the relay did not answer");
+        }
+        return;
+    case PairPoll::Ready:
+        _visitor = std::move(_attempt->conn);
+        _attempt.reset();
+        _waiting = false;
+        return;
+    case PairPoll::Rejected:
+        retryLater(nowMs,
+                   _attempt->pair.lastStatus() == WelcomeStatus::Rejected,
+                   _attempt->pair.errorText());
+        return;
+    case PairPoll::Closed:
+    case PairPoll::Error:
+        retryLater(nowMs, !_waiting, _attempt->pair.errorText());
+        return;
+    }
+}
+
+bool HostDoor::takeVisitor(TcpConn& out) {
+    if (!_visitor.isOpen()) return false;
+    out = std::move(_visitor);
+    _nextAttemptMs = 0;
+    return true;
+}
+
+DoorKnock knockAtHostDoor(const Endpoint& relay, const Endpoint& host,
+                          int budgetMs,
+                          const std::function<bool()>& keepGoing,
+                          TcpConn& out, std::string& error) {
+    const auto cancelled = [&keepGoing] {
+        return keepGoing && !keepGoing();
+    };
+    const uint64_t startMs = nowUs() / 1000ull;
+    const uint64_t deadlineMs = startMs + (budgetMs > 0 ? budgetMs : 0);
+    for (;;) {
+        TcpConn conn;
+        RelayPairClient pair;
+        if (!pair.beginDoor(conn, relay, host, RelayRole::Client,
+                            (std::min)(budgetMs, kDoorConnectTimeoutMs),
+                            &error)) {
+            return DoorKnock::Unreachable;
+        }
+        PairPoll result = PairPoll::Waiting;
+        while (result == PairPoll::Waiting) {
+            if (cancelled()) return DoorKnock::Cancelled;
+            if (nowUs() / 1000ull >= deadlineMs) {
+                error = "the relay did not answer";
+                return DoorKnock::Unreachable;
+            }
+            result = pair.poll(conn, 50, &error);
+        }
+        if (result == PairPoll::Ready) {
+            out = std::move(conn);
+            return DoorKnock::Paired;
+        }
+        if (result != PairPoll::Rejected) return DoorKnock::Unreachable;
+        const bool absent = pair.lastStatus() == WelcomeStatus::RoomNotFound;
+        if (!absent && pair.lastStatus() != WelcomeStatus::RoomFull)
+            return DoorKnock::Refused;
+        // the host reopens its door after every visitor: absent and full are both normal for a moment
+        const uint64_t nowMs = nowUs() / 1000ull;
+        if (nowMs + kDoorKnockPauseMs >= deadlineMs
+            || (absent && nowMs - startMs >= kDoorNotHomeMs)) {
+            return DoorKnock::NotHome;
+        }
+        conn.close();
+        Sleep(kDoorKnockPauseMs);
+        if (cancelled()) return DoorKnock::Cancelled;
+    }
+}
+
 void RelayUdpClient::reset() {
     _pair = {};
     _directPeer = {};
     _observed = {};
+    _path.reset();
     _configured = false;
     _ready = false;
     _directObserved = false;
@@ -437,9 +647,19 @@ bool RelayUdpClient::serviceWith(RelaySendFn send, void* context,
         return false;
     }
 
-    if (!_ready &&
+    const bool answering = _path.answerDue();
+    const bool registerDue = !_ready &&
         intervalDue(_registerAttempted, _lastRegisterMs, nowMs,
-                    kRegisterIntervalMs)) {
+                    kRegisterIntervalMs);
+    const bool observedWanted =
+        _observedEnabled && !_observed.valid && !_observedExhausted;
+    const bool observedDue = observedWanted &&
+        intervalDue(_observedRequestAttempted, _lastObservedRequestMs, nowMs,
+                    kObservedRequestIntervalMs);
+    if (answering || registerDue || observedDue)
+        _path.noteSent(registerDue || observedDue);
+
+    if (registerDue || (answering && !_ready)) {
         Register registration{};
         registration.room = _pair.room;
         registration.domain = _pair.domain;
@@ -450,6 +670,7 @@ bool RelayUdpClient::serviceWith(RelaySendFn send, void* context,
             publishError("failed to encode relay UDP Register", error);
             return false;
         }
+        _path.wrap(encoded);
 
         // count the attempt even on a send error, or a per-frame caller busy-loops sendto
         _registerAttempted = true;
@@ -462,9 +683,7 @@ bool RelayUdpClient::serviceWith(RelaySendFn send, void* context,
         ++_stats.registersSent;
     }
 
-    if (_observedEnabled && !_observed.valid && !_observedExhausted &&
-        intervalDue(_observedRequestAttempted, _lastObservedRequestMs, nowMs,
-                    kObservedRequestIntervalMs)) {
+    if (observedDue || (answering && observedWanted)) {
         _observedRequestAttempted = true;
         _lastObservedRequestMs = nowMs;
         if (_observedRequestsSent >= kMaxObservedRequests) {
@@ -476,7 +695,10 @@ bool RelayUdpClient::serviceWith(RelaySendFn send, void* context,
             request.role = _pair.role;
             request.token = _pair.token;
             std::vector<uint8_t> encoded;
-            if (!encodeObservedRequest(request, encoded)) {
+            const bool requestEncoded =
+                encodeObservedRequest(request, encoded);
+            _path.wrap(encoded);
+            if (!requestEncoded) {
                 _observedExhausted = true;
             } else if (send(context, _pair.relayEndpoint, encoded.data(),
                             encoded.size())) {
@@ -551,6 +773,13 @@ UdpInbound RelayUdpClient::handleInbound(const uint8_t* bytes, size_t length,
             } else {
                 ++_stats.observedRejected;
             }
+            return UdpInbound::Consumed;
+        }
+        if (recordVersion == kPathVersion) {
+            if (_path.consume(bytes, length))
+                ++_stats.pathChallenges;
+            else
+                ++_stats.invalidRelayControl;
             return UdpInbound::Consumed;
         }
         if (recordVersion != kVersion) {

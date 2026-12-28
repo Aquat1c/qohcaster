@@ -105,6 +105,7 @@ struct SourceAutopunchConfig {
 
 struct SourceRelayConfig {
     bool enabled = false;
+    bool ownRoom = false;
     RouteEndpoint relay{};
     qnet::relay::RoomId room{};
     qnet::relay::RegistrationToken sourceToken{};
@@ -391,6 +392,9 @@ struct SidecarStatus {
     uint16_t topologyQsrPort = 0;
     size_t topologyEnrolled = 0;
     size_t topologyAttached = 0;
+
+    bool relaySourceReady = false;
+    bool relaySourceGone = false;
 
     uint64_t retentionRemainingMs = 0;
     uint64_t drainDeadlineRemainingMs = 0;
@@ -967,6 +971,7 @@ private:
     AdmissionPolicy _policy = AdmissionPolicy::Public;
     bool _clientPrivateRootDormant = false;
     bool _topologyRelayLaneReady = false;
+    bool _relaySourceGone = false;
     bool _clientPrivateRuntimeApplied = false;
     struct ClientPrivateRuntimeProjection {
         uint32_t processId = 0u;

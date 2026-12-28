@@ -2312,7 +2312,10 @@ static SocketDrainResult drainModernSocket(
                     continue;
                 }
                 if (relayIngress
-                    == qnetplay::spectator::RelayViewerIngress::Ready) {
+                        == qnetplay::spectator::RelayViewerIngress::Ready
+                    || relayIngress
+                        == qnetplay::spectator::RelayViewerIngress::
+                            Challenged) {
                     continue;
                 }
                 if (relayIngress

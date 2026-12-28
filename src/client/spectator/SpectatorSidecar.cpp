@@ -32,7 +32,6 @@
 #include "net/AutopunchPeerSet.h"
 #include "net/RouteCandidates.h"
 #include "net/Sockets.h"
-#include <mstcpip.h>
 #endif
 
 namespace qclient::spectator {
@@ -766,6 +765,7 @@ bool SpectatorSidecar::start(std::unique_ptr<SidecarTransport> transport,
         if (!_clientPrivateRootDormant
             && !_transport->configureSourceRelay(
                 _config.sourceRelay, traversalWarning)) {
+            _relaySourceGone = true;
             _diagnostics.note(
                 DiagEvent::RouteLost, nowMs,
                 traversalWarning.empty()
@@ -4343,6 +4343,7 @@ void SpectatorSidecar::handleTransportEvent(
         return;
     }
     if (event.kind == SidecarTransportEventKind::RelaySourceUnavailable) {
+        _relaySourceGone = true;
         retireRelayIngress(nowMs);
         _diagnostics.note(
             DiagEvent::RouteLost, nowMs,
@@ -4523,6 +4524,10 @@ SidecarStatus SpectatorSidecar::status() const {
     out.conflictingTerminalRequests = _terminalConflicts;
     out.truncatedRecords = _truncatedRecords;
 
+    out.relaySourceReady =
+        _transport && _transport->relaySourceGeneration() != 0u;
+    out.relaySourceGone = _relaySourceGone;
+
     out.viewerCount = _viewers.size();
     out.viewerCapacity = _maxViewers;
     out.pendingApprovals = pendingApprovals().size();
@@ -4695,8 +4700,8 @@ constexpr uint64_t kSourceRelayInitialBackoffMs = 250;
 constexpr uint64_t kSourceRelayMaximumBackoffMs = 4000;
 constexpr uint64_t kSourceRelayRetryWindowMs = 30000;
 constexpr uint32_t kSourceRelayMaximumAttempts = 8;
-constexpr ULONG kSourceRelayKeepAliveIdleMs = 10000;
-constexpr ULONG kSourceRelayKeepAliveIntervalMs = 2000;
+constexpr uint32_t kSourceRelayKeepAliveIdleMs = 10000;
+constexpr uint32_t kSourceRelayKeepAliveIntervalMs = 2000;
 
 class UdpSidecarTransport final : public SidecarTransport {
 public:
@@ -4839,7 +4844,9 @@ public:
         qnet::relay::SpectatorHello hello{};
         hello.room = config.room;
         hello.party = qnet::relay::SpectatorParty::Source;
-        hello.admission = qnet::relay::SpectatorAdmission::None;
+        hello.admission = config.ownRoom
+            ? qnet::relay::SpectatorAdmission::Owner
+            : qnet::relay::SpectatorAdmission::None;
         hello.sourceToken = config.sourceToken;
         hello.sessionId = config.identity.sessionId;
         if (!qnet::relay::encodeSpectatorHello(hello, _relayHello)) {
@@ -5185,26 +5192,11 @@ private:
         const SOCKET connected = _relayConnectingSocket;
         _relayConnectingSocket = INVALID_SOCKET;
         BOOL noDelay = TRUE;
-        BOOL keepAlive = TRUE;
         (void)setsockopt(
             connected, IPPROTO_TCP, TCP_NODELAY,
             reinterpret_cast<const char*>(&noDelay), sizeof(noDelay));
-        (void)setsockopt(
-            connected, SOL_SOCKET, SO_KEEPALIVE,
-            reinterpret_cast<const char*>(&keepAlive),
-            sizeof(keepAlive));
-        // a cable or wi-fi loss sends no fin: bound keepalive so a dead lease is noticed
-        tcp_keepalive keepAliveTiming{};
-        keepAliveTiming.onoff = 1;
-        keepAliveTiming.keepalivetime =
-            kSourceRelayKeepAliveIdleMs;
-        keepAliveTiming.keepaliveinterval =
-            kSourceRelayKeepAliveIntervalMs;
-        DWORD keepAliveBytes = 0;
-        (void)WSAIoctl(
-            connected, SIO_KEEPALIVE_VALS,
-            &keepAliveTiming, sizeof(keepAliveTiming),
-            nullptr, 0, &keepAliveBytes, nullptr, nullptr);
+        qnet::keepTcpAlive(connected, kSourceRelayKeepAliveIdleMs,
+                           kSourceRelayKeepAliveIntervalMs);
         _relayControl = qnet::TcpConn(connected);
         if (!_relayControl.sendMsg(
                 qnet::relay::kTcpEnvelopeType,

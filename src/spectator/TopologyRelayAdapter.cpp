@@ -51,6 +51,7 @@ bool TopologyRelayNodeAdapter::configure(const TopologyRelayBinding& binding) {
 
 void TopologyRelayNodeAdapter::reset() {
     _binding = {};
+    _path.reset();
     _ready = false;
     _detached = false;
     _registrationAttempts = 0;
@@ -94,6 +95,8 @@ TopologyRelayIngress TopologyRelayNodeAdapter::decodeInbound(
     }
     if (!validTopologyRelayBinding(_binding) || bytes == nullptr)
         return TopologyRelayIngress::Rejected;
+    if (_path.consume(bytes, length))
+        return TopologyRelayIngress::Challenged;
 
     if (qnet::relay::hasTopologyFrameKind(bytes, length)) {
         qnet::relay::TopologyFrameHeader header{};
@@ -154,6 +157,10 @@ TopologyRelayIngress TopologyRelayNodeAdapter::decodeInbound(
 
 bool TopologyRelayNodeAdapter::registrationDue(uint64_t nowMs) const {
     if (!_binding.enabled || _ready || _detached) return false;
+    return _path.answerDue() || timedRegistrationDue(nowMs);
+}
+
+bool TopologyRelayNodeAdapter::timedRegistrationDue(uint64_t nowMs) const {
     if (_registrationAttempts == 0) return true;
     if (nowMs < _lastRegistrationMs) return true;
     const uint64_t retryMs =
@@ -178,6 +185,8 @@ bool TopologyRelayNodeAdapter::encodeRegistration(uint64_t nowMs,
     registration.token = _binding.token;
     registration.nodeId = _binding.nodeId;
     if (!qnet::relay::encodeTopologyRegister(registration, out)) return false;
+    _path.wrap(out);
+    _path.noteSent(force || timedRegistrationDue(nowMs));
     if (_registrationAttempts != std::numeric_limits<uint32_t>::max())
         ++_registrationAttempts;
     _lastRegistrationMs = nowMs;
@@ -217,6 +226,7 @@ bool TopologyRelayAuthorityAdapter::configure(
 
 void TopologyRelayAuthorityAdapter::reset() {
     _binding = {};
+    _path.reset();
     _registrationAttempts = 0;
     _lastRegistrationMs = 0;
 }
@@ -256,6 +266,8 @@ TopologyRelayIngress TopologyRelayAuthorityAdapter::decodeInbound(
     }
     if (!validTopologyRelayAuthorityBinding(_binding) || bytes == nullptr)
         return TopologyRelayIngress::Rejected;
+    if (_path.consume(bytes, length))
+        return TopologyRelayIngress::Challenged;
 
     if (qnet::relay::hasTopologyFrameKind(bytes, length)) {
         qnet::relay::TopologyFrameHeader header{};
@@ -316,6 +328,11 @@ TopologyRelayIngress TopologyRelayAuthorityAdapter::decodeInbound(
 bool TopologyRelayAuthorityAdapter::registrationDue(
     const uint64_t nowMs) const {
     if (!_binding.enabled) return false;
+    return _path.answerDue() || timedRegistrationDue(nowMs);
+}
+
+bool TopologyRelayAuthorityAdapter::timedRegistrationDue(
+    const uint64_t nowMs) const {
     if (_registrationAttempts == 0) return true;
     if (nowMs < _lastRegistrationMs) return true;
     const uint64_t retryMs =
@@ -339,6 +356,8 @@ bool TopologyRelayAuthorityAdapter::encodeRegistration(
     registration.token = _binding.token;
     registration.nodeId = 0;
     if (!qnet::relay::encodeTopologyRegister(registration, out)) return false;
+    _path.wrap(out);
+    _path.noteSent(force || timedRegistrationDue(nowMs));
     if (_registrationAttempts != std::numeric_limits<uint32_t>::max())
         ++_registrationAttempts;
     _lastRegistrationMs = nowMs;

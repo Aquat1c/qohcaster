@@ -14,6 +14,7 @@
 
 #include "RelayServerCore.h"
 #include "../net/Protocol.h"
+#include "../net/RouteCandidates.h"
 
 #include <algorithm>
 #include <array>
@@ -96,6 +97,7 @@ constexpr uint64_t kTcpByteBurstMultiplier = 2;
 constexpr size_t kSocketReadBuffer = 32 * 1024;
 constexpr uint64_t kCleanupIntervalMs = 250;
 constexpr size_t kLatencySamples = 256;
+constexpr uint64_t kPathCookieEpochMs = 60'000;
 constexpr size_t kMaximumUsedGrantIds = 4096;
 constexpr size_t kMaximumSpectatorUdpFrameBytes =
     qnet::relay::kSpectatorFrameHeaderSize
@@ -197,6 +199,14 @@ bool passLivesTooLong(const uint64_t expiryUnix, const uint64_t nowUnix,
 bool sameEndpoint(const sockaddr_in& left, const sockaddr_in& right) {
     return left.sin_addr.s_addr == right.sin_addr.s_addr
         && left.sin_port == right.sin_port;
+}
+
+bool knownPath(const sockaddr_in& source,
+               const uint32_t loginIpv4,
+               const bool registered,
+               const sockaddr_in& registeredEndpoint) {
+    return source.sin_addr.s_addr == loginIpv4
+        || (registered && sameEndpoint(registeredEndpoint, source));
 }
 
 Ipv4Endpoint protocolEndpoint(const sockaddr_in& endpoint) {
@@ -431,6 +441,7 @@ struct Connection {
     bool closeAfterFlush = false;
     Lane lane = Lane::Pending;
     RoomId room{};
+    Id128 doorTag{};
     RelayRole role = RelayRole::Host;
     SpectatorParty party = SpectatorParty::Viewer;
     uint64_t viewerId = 0;
@@ -554,6 +565,8 @@ struct Room {
     uint64_t lastActivityMs = 0;
     bool paired = false;
     bool retainedSpectatorOnly = false;
+    bool hostOwned = false;
+    bool door = false;
     bool playerIdentityBound = false;
     uint64_t playerSessionId = 0;
     qnetplay::wire::SessionCookie playerCookie{};
@@ -617,6 +630,8 @@ struct RelayService::State {
     uint64_t lastMetricsMs = 0;
     uint64_t roomOrdinal = 0;
     uint64_t roomTagSalt = 0;
+    std::array<uint8_t, 32> pathSecret{};
+    bool pathSecretReady = false;
     uint32_t totalViewers = 0;
     uint32_t spectatorRooms = 0;
     uint32_t totalTopologyNodes = 0;
@@ -686,25 +701,55 @@ struct RelayService::State {
     void receiveUdp(uint64_t now);
     void receiveTcp(SOCKET socket);
     void flushTcp(SOCKET socket);
-    void processHello(SOCKET socket, const qnet::relay::Hello& hello);
+    void processHello(SOCKET socket, const qnet::relay::Hello& hello,
+                      bool door = false);
+    void processDoorHello(SOCKET socket,
+                          const qnet::relay::DoorHello& hello);
+    bool roomQuotaLeft(const Connection& connection);
+    Room& openRoom(const RoomId& id, const Connection& connection);
+    bool ownsSpectatorLanes(const Room& room,
+                            const RegistrationToken& token);
     void processSpectatorHello(SOCKET socket,
                                const qnet::relay::SpectatorHello& hello);
     void processProxyBytes(SOCKET socket, const uint8_t* bytes, size_t length);
     void pairRoom(Room& room, uint64_t now);
+    bool secretId(const uint8_t* body, size_t length, Id128& out) const;
+    bool pathCookie(const sockaddr_in& source,
+                    uint64_t epoch,
+                    qnet::relay::PathCookie& out) const;
+    bool pathCookieValid(const sockaddr_in& source,
+                         const qnet::relay::PathCookie& cookie,
+                         uint64_t now) const;
+    bool acceptPath(const sockaddr_in& source,
+                    uint32_t loginIpv4,
+                    bool registered,
+                    const sockaddr_in& registeredEndpoint,
+                    bool pathProven,
+                    uint64_t now);
+    void processRelayRecord(const uint8_t* bytes,
+                            size_t length,
+                            uint16_t version,
+                            const sockaddr_in& source,
+                            bool pathProven,
+                            uint64_t now);
     Room* bindPlayerRegistration(const RoomId& roomId,
                                  RelayRole role,
                                  const RegistrationToken& token,
                                  const sockaddr_in& source,
+                                 bool pathProven,
                                  uint64_t now);
     void processRegister(const Register& registration,
                          const sockaddr_in& source,
+                         bool pathProven,
                          uint64_t now);
     void processObservedRequest(const qnet::relay::ObservedRequest& request,
                                 const sockaddr_in& source,
+                                bool pathProven,
                                 uint64_t now);
     void processSpectatorRegister(
         const qnet::relay::SpectatorRegister& registration,
         const sockaddr_in& source,
+        bool pathProven,
         uint64_t now);
     void processSpectatorDetach(const qnet::relay::SpectatorDetach& detach,
                                 const sockaddr_in& source,
@@ -724,6 +769,7 @@ struct RelayService::State {
     void processTopologyRegister(
         const qnet::relay::TopologyRegister& registration,
         const sockaddr_in& source,
+        bool pathProven,
         uint64_t now);
     void processTopologyDetach(const qnet::relay::TopologyDetach& detach,
                                const sockaddr_in& source,
@@ -1223,7 +1269,9 @@ bool RelayService::State::sendWelcome(
     const RegistrationToken& spectatorRegistrationToken,
     const RegistrationToken& viewerAccessToken) {
     Welcome welcome{};
-    welcome.room = connection.room;
+    // the real door room never leaves the relay: knowing it lets a plain host Hello take the address over
+    welcome.room =
+        idIsZero(connection.doorTag) ? connection.room : connection.doorTag;
     welcome.domain = LaneDomain::Player;
     welcome.role = connection.role;
     welcome.status = status;
@@ -1384,15 +1432,83 @@ void RelayService::State::pairRoom(Room& room, const uint64_t now) {
     host->prePairBytes.clear();
     client->prePairBytes.clear();
 
+    if (room.door) ++metrics.doorVisits;
     log(LogLevel::Info,
-        "[%s] paired host=%s client=%s",
+        "[%s] paired%s host=%s client=%s",
         roomLabel(room).c_str(),
+        room.door ? " at the door" : "",
         endpointText(host->remote).c_str(),
         endpointText(client->remote).c_str());
 }
 
+bool RelayService::State::roomQuotaLeft(const Connection& connection) {
+    if (rooms.size() >= config.maximumRooms) return false;
+    if (ipState(connection.remote.sin_addr.s_addr).rooms
+        >= config.maximumRoomsPerIp) {
+        ++metrics.ipQuotaRejects;
+        return false;
+    }
+    return true;
+}
+
+Room& RelayService::State::openRoom(const RoomId& id,
+                                    const Connection& connection) {
+    Room created{};
+    created.id = id;
+    created.ordinal = ++roomOrdinal;
+    created.tag = roomTag(id);
+    created.createdMs = connection.lastActivityMs;
+    created.lastActivityMs = connection.lastActivityMs;
+    created.ownerIpv4 = connection.remote.sin_addr.s_addr;
+    Room& room = rooms.emplace(id, std::move(created)).first->second;
+    ++ipState(room.ownerIpv4).rooms;
+    ++metrics.roomsOpened;
+    return room;
+}
+
+bool RelayService::State::ownsSpectatorLanes(
+    const Room& room,
+    const RegistrationToken& token) {
+    if (idIsZero(token) || !sameId(room.spectatorRegistrationToken, token))
+        return false;
+    return room.hostOwned
+        || findConnection(
+               room.peers[roleIndex(RelayRole::Host)].tcpSocket) != nullptr;
+}
+
+void RelayService::State::processDoorHello(
+    const SOCKET socket,
+    const qnet::relay::DoorHello& hello) {
+    Connection* const connection = findConnection(socket);
+    if (connection == nullptr) return;
+    connection->doorTag = hello.tag;
+
+    qnet::relay::Hello player{};
+    player.room = hello.tag;
+    player.role = hello.role;
+    const uint32_t login = connection->remote.sin_addr.s_addr;
+    const bool lanLogin =
+        qnet::isPrivateBE(login) || qnet::isLoopbackBE(login);
+    const bool mayHost = login == hello.host.ipv4
+        || (config.trustLanHosts && lanLogin);
+    std::array<uint8_t, 10> body{ 'd', 'o', 'o', 'r' };
+    std::memcpy(body.data() + 4u, &hello.host.ipv4, 4u);
+    std::memcpy(body.data() + 8u, &hello.host.port, 2u);
+    RoomId room{};
+    if (!config.spectatorLaneEnabled
+        || (hello.role == RelayRole::Host && !mayHost)
+        || !secretId(body.data(), body.size(), room)) {
+        ++metrics.doorRejects;
+        rejectConnection(*connection, player, WelcomeStatus::Rejected);
+        return;
+    }
+    player.room = room;
+    processHello(socket, player, true);
+}
+
 void RelayService::State::processHello(const SOCKET socket,
-                                       const qnet::relay::Hello& hello) {
+                                       const qnet::relay::Hello& hello,
+                                       const bool door) {
     Connection* connection = findConnection(socket);
     if (connection == nullptr) return;
     connection->room = hello.room;
@@ -1411,29 +1527,15 @@ void RelayService::State::processHello(const SOCKET socket,
         return;
     }
     if (hello.role == RelayRole::Host && room == nullptr) {
-        const uint32_t ipv4 = connection->remote.sin_addr.s_addr;
-        if (rooms.size() >= config.maximumRooms) {
+        if (!roomQuotaLeft(*connection)) {
             rejectConnection(*connection, hello, WelcomeStatus::ServerFull);
             return;
         }
-        if (ipState(ipv4).rooms >= config.maximumRoomsPerIp) {
-            ++metrics.ipQuotaRejects;
-            rejectConnection(*connection, hello, WelcomeStatus::ServerFull);
-            return;
-        }
-        Room created{};
-        created.id = hello.room;
-        created.ordinal = ++roomOrdinal;
-        created.tag = roomTag(hello.room);
-        created.createdMs = connection->lastActivityMs;
-        created.lastActivityMs = connection->lastActivityMs;
-        created.ownerIpv4 = ipv4;
-        const auto result = rooms.emplace(hello.room, std::move(created));
-        room = &result.first->second;
-        ++ipState(ipv4).rooms;
-        ++metrics.roomsOpened;
+        room = &openRoom(hello.room, *connection);
+        room->door = door;
     }
-    if (room == nullptr || room->paired || room->retainedSpectatorOnly) {
+    if (room == nullptr || room->paired || room->retainedSpectatorOnly
+        || room->door != door) {
         rejectConnection(*connection, hello, WelcomeStatus::RoomFull);
         return;
     }
@@ -1517,7 +1619,21 @@ void RelayService::State::processSpectatorHello(
     const SpectatorGrantVerifier* const grantVerifier =
         verifier != nullptr ? verifier : &defaultSpectatorGrantVerifier();
 
-    Room* const room = findRoom(hello.room);
+    const bool ownerHello = hello.party == SpectatorParty::Source
+        && hello.admission == SpectatorAdmission::Owner;
+    Room* room = findRoom(hello.room);
+    if (ownerHello && room == nullptr) {
+        if (spectatorRooms >= config.maximumSpectatorRooms
+            || !roomQuotaLeft(*connection)) {
+            rejectSpectator(
+                *connection, hello, SpectatorStatus::CapacityReached);
+            return;
+        }
+        room = &openRoom(hello.room, *connection);
+        room->retainedSpectatorOnly = true;
+        room->hostOwned = true;
+        room->spectatorRegistrationToken = hello.sourceToken;
+    }
     if (room == nullptr
         || (!room->paired && !room->retainedSpectatorOnly)) {
         rejectSpectator(*connection, hello, SpectatorStatus::RoomNotFound);
@@ -1527,17 +1643,13 @@ void RelayService::State::processSpectatorHello(
     const uint64_t now = connection->lastActivityMs;
 
     if (hello.party == SpectatorParty::Source) {
-        if (!room->paired) {
+        if (!ownerHello && !room->paired) {
             rejectSpectator(
                 *connection, hello, SpectatorStatus::SourceUnavailable);
             return;
         }
-        Connection* const hostTcp =
-            findConnection(room->peers[roleIndex(RelayRole::Host)].tcpSocket);
-        if (hostTcp == nullptr
-            || hostTcp->remote.sin_addr.s_addr
-                != connection->remote.sin_addr.s_addr
-            || !sameId(room->spectatorRegistrationToken, hello.sourceToken)) {
+        if (ownerHello != room->hostOwned
+            || !ownsSpectatorLanes(*room, hello.sourceToken)) {
             ++metrics.grantRejects;
             rejectSpectator(
                 *connection, hello, SpectatorStatus::GrantRejected);
@@ -1638,7 +1750,8 @@ void RelayService::State::processSpectatorHello(
     const uint64_t nowUnix = wallUnixSeconds();
 
     if (publicAdmission) {
-        if (!sameId(room->viewerAccessToken, hello.sourceToken)) {
+        if (idIsZero(room->viewerAccessToken)
+            || !sameId(room->viewerAccessToken, hello.sourceToken)) {
             ++metrics.grantRejects;
             rejectSpectator(
                 *connection, hello, SpectatorStatus::GrantRejected);
@@ -2003,18 +2116,12 @@ void RelayService::State::processTopologyHello(
     const uint64_t now = connection->lastActivityMs;
 
     if (hello.party == TopologyParty::Authority) {
-        if (!room->paired) {
+        if (!room->paired && !room->hostOwned) {
             rejectTopology(
                 *connection, hello, TopologyStatus::AuthorityUnavailable);
             return;
         }
-        Connection* const hostTcp =
-            findConnection(room->peers[roleIndex(RelayRole::Host)].tcpSocket);
-        if (hostTcp == nullptr
-            || hostTcp->remote.sin_addr.s_addr
-                != connection->remote.sin_addr.s_addr
-            || !sameId(room->spectatorRegistrationToken,
-                       hello.authorityToken)) {
+        if (!ownsSpectatorLanes(*room, hello.authorityToken)) {
             ++metrics.topologyGrantRejects;
             rejectTopology(
                 *connection, hello, TopologyStatus::GrantRejected);
@@ -2445,6 +2552,7 @@ void RelayService::State::sendTopologyReady(Room& room, NodeState& node) {
 void RelayService::State::processTopologyRegister(
     const qnet::relay::TopologyRegister& registration,
     const sockaddr_in& source,
+    const bool pathProven,
     const uint64_t now) {
     if (!config.topologyLaneEnabled) return;
     Room* const room = findRoom(registration.room);
@@ -2458,8 +2566,10 @@ void RelayService::State::processTopologyRegister(
 
     if (registration.party == TopologyParty::Authority) {
         if (!sameId(lane.authorityToken, registration.token)
-            || source.sin_addr.s_addr != lane.authorityIpv4
-            || !lane.registrationRate.consume(1, now)) {
+            || !lane.registrationRate.consume(1, now)
+            || !acceptPath(source, lane.authorityIpv4,
+                           lane.authorityUdpRegistered,
+                           lane.authorityUdpEndpoint, pathProven, now)) {
             return;
         }
         if (existingBinding != udpBindings.end()
@@ -2500,8 +2610,9 @@ void RelayService::State::processTopologyRegister(
     if (it == lane.nodes.end()) return;
     NodeState& node = it->second;
     if (!sameId(node.token, registration.token)
-        || source.sin_addr.s_addr != node.ipv4
-        || !node.registrationRate.consume(1, now)) {
+        || !node.registrationRate.consume(1, now)
+        || !acceptPath(source, node.ipv4, node.udpRegistered,
+                       node.udpEndpoint, pathProven, now)) {
         return;
     }
     if (existingBinding != udpBindings.end()
@@ -2544,7 +2655,9 @@ void RelayService::State::processTopologyDetach(
 
     if (detach.party == TopologyParty::Authority) {
         if (!sameId(lane.authorityToken, detach.token)
-            || source.sin_addr.s_addr != lane.authorityIpv4) {
+            || !knownPath(source, lane.authorityIpv4,
+                          lane.authorityUdpRegistered,
+                          lane.authorityUdpEndpoint)) {
             return;
         }
         if (detach.nodeId != 0u) {
@@ -2558,7 +2671,8 @@ void RelayService::State::processTopologyDetach(
     const auto it = lane.nodes.find(detach.nodeId);
     if (it == lane.nodes.end()) return;
     if (!sameId(it->second.token, detach.token)
-        || source.sin_addr.s_addr != it->second.ipv4) {
+        || !knownPath(source, it->second.ipv4, it->second.udpRegistered,
+                      it->second.udpEndpoint)) {
         return;
     }
     detachTopologyNode(*room, detach.nodeId,
@@ -2767,14 +2881,24 @@ void RelayService::State::receiveTcp(const SOCKET socket) {
             return;
         }
 
-        qnet::relay::Hello hello{};
-        if (!haveVersion
-            || qnet::relay::decodeHello(body, bodyLength, hello)
+        if (haveVersion && version == qnet::relay::kDoorVersion) {
+            qnet::relay::DoorHello doorHello{};
+            if (qnet::relay::decodeDoorHello(body, bodyLength, doorHello)
                 != qnet::relay::DecodeError::None) {
-            closeSingle(socket, "invalid relay Hello");
-            return;
+                closeSingle(socket, "invalid door Hello");
+                return;
+            }
+            processDoorHello(socket, doorHello);
+        } else {
+            qnet::relay::Hello hello{};
+            if (!haveVersion
+                || qnet::relay::decodeHello(body, bodyLength, hello)
+                    != qnet::relay::DecodeError::None) {
+                closeSingle(socket, "invalid relay Hello");
+                return;
+            }
+            processHello(socket, hello);
         }
-        processHello(socket, hello);
         connection = findConnection(socket);
         if (connection != nullptr && connection->assignedRoom
             && !trailing.empty()) {
@@ -2954,6 +3078,76 @@ void RelayService::State::acceptConnections(const uint64_t now) {
     }
 }
 
+bool RelayService::State::secretId(const uint8_t* const body,
+                                   const size_t length,
+                                   Id128& out) const {
+#if QRELAY_HAS_SPECTATOR_GRANT
+    if (!pathSecretReady) return false;
+    std::array<uint8_t, 32> digest{};
+    qsp::hmacSha256(pathSecret.data(), pathSecret.size(), body, length,
+                    digest);
+    std::memcpy(&out.low, digest.data(), 8u);
+    std::memcpy(&out.high, digest.data() + 8u, 8u);
+    return !idIsZero(out);
+#else
+    (void)body; (void)length; (void)out;
+    return false;
+#endif
+}
+
+bool RelayService::State::pathCookie(const sockaddr_in& source,
+                                     const uint64_t epoch,
+                                     qnet::relay::PathCookie& out) const {
+    std::array<uint8_t, 14> body{};
+    std::memcpy(body.data(), &source.sin_addr.s_addr, 4u);
+    std::memcpy(body.data() + 4u, &source.sin_port, 2u);
+    std::memcpy(body.data() + 6u, &epoch, 8u);
+    return secretId(body.data(), body.size(), out);
+}
+
+bool RelayService::State::pathCookieValid(
+    const sockaddr_in& source,
+    const qnet::relay::PathCookie& cookie,
+    const uint64_t now) const {
+    const uint64_t epoch = now / kPathCookieEpochMs;
+    qnet::relay::PathCookie expected{};
+    if (pathCookie(source, epoch, expected) && sameId(expected, cookie))
+        return true;
+    return epoch != 0u && pathCookie(source, epoch - 1u, expected)
+        && sameId(expected, cookie);
+}
+
+bool RelayService::State::acceptPath(const sockaddr_in& source,
+                                     const uint32_t loginIpv4,
+                                     const bool registered,
+                                     const sockaddr_in& registeredEndpoint,
+                                     const bool pathProven,
+                                     const uint64_t now) {
+    if (pathProven
+        || knownPath(source, loginIpv4, registered, registeredEndpoint)) {
+        return true;
+    }
+    // the reply must stay smaller than the registration, or a token holder can aim the relay at someone else
+    static_assert(qnet::relay::kPathChallengeSize
+                      < qnet::relay::kRegisterSize,
+                  "a path challenge must not amplify");
+    qnet::relay::PathCookie cookie{};
+    std::vector<uint8_t> encoded;
+    if (!pathCookie(source, now / kPathCookieEpochMs, cookie)
+        || !qnet::relay::encodePathChallenge(cookie, encoded)) {
+        return false;
+    }
+    (void)sendto(
+        udpSocket,
+        reinterpret_cast<const char*>(encoded.data()),
+        static_cast<int>(encoded.size()),
+        0,
+        reinterpret_cast<const sockaddr*>(&source),
+        sizeof(source));
+    ++metrics.pathChallenges;
+    return false;
+}
+
 void RelayService::State::sendReady(Room& room, const RelayRole recipient) {
     PeerState* const own = findPeer(room, recipient);
     const PeerState* const peer = findPeer(room, oppositeRole(recipient));
@@ -2981,15 +3175,18 @@ Room* RelayService::State::bindPlayerRegistration(
     const RelayRole role,
     const RegistrationToken& token,
     const sockaddr_in& source,
+    const bool pathProven,
     const uint64_t now) {
     Room* const room = findRoom(roomId);
     if (room == nullptr || !room->paired) return nullptr;
     PeerState* const peer = findPeer(*room, role);
     Connection* const tcp = findConnection(peer->tcpSocket);
     if (tcp == nullptr
-        || source.sin_addr.s_addr != tcp->remote.sin_addr.s_addr
         || !sameId(peer->token, token)
-        || !peer->registrationRate.consume(1, now)) {
+        || !peer->registrationRate.consume(1, now)
+        || !acceptPath(source, tcp->remote.sin_addr.s_addr,
+                       peer->udpRegistered, peer->udpEndpoint, pathProven,
+                       now)) {
         return nullptr;
     }
 
@@ -3026,13 +3223,15 @@ Room* RelayService::State::bindPlayerRegistration(
 
 void RelayService::State::processRegister(const Register& registration,
                                           const sockaddr_in& source,
+                                          const bool pathProven,
                                           const uint64_t now) {
     if (registration.domain != LaneDomain::Player) {
         ++metrics.crossLaneRejects;
         return;
     }
     Room* const room = bindPlayerRegistration(
-        registration.room, registration.role, registration.token, source, now);
+        registration.room, registration.role, registration.token, source,
+        pathProven, now);
     if (room == nullptr) return;
     sendReady(*room, RelayRole::Host);
     sendReady(*room, RelayRole::Client);
@@ -3041,15 +3240,18 @@ void RelayService::State::processRegister(const Register& registration,
 void RelayService::State::processObservedRequest(
     const qnet::relay::ObservedRequest& request,
     const sockaddr_in& source,
+    const bool pathProven,
     const uint64_t now) {
     if (request.domain != LaneDomain::Player) {
         ++metrics.crossLaneRejects;
         return;
     }
+    const uint64_t challengesBefore = metrics.pathChallenges;
     Room* const room = bindPlayerRegistration(
-        request.room, request.role, request.token, source, now);
+        request.room, request.role, request.token, source, pathProven, now);
     if (room == nullptr) {
-        ++metrics.observedRejects;
+        if (metrics.pathChallenges == challengesBefore)
+            ++metrics.observedRejects;
         return;
     }
 
@@ -3132,6 +3334,7 @@ void RelayService::State::sendSpectatorReady(Room& room,
 void RelayService::State::processSpectatorRegister(
     const qnet::relay::SpectatorRegister& registration,
     const sockaddr_in& source,
+    const bool pathProven,
     const uint64_t now) {
     if (!config.spectatorLaneEnabled) return;
     Room* const room = findRoom(registration.room);
@@ -3145,8 +3348,9 @@ void RelayService::State::processSpectatorRegister(
 
     if (registration.party == SpectatorParty::Source) {
         if (!sameId(lane.sourceToken, registration.token)
-            || source.sin_addr.s_addr != lane.sourceIpv4
-            || !lane.registrationRate.consume(1, now)) {
+            || !lane.registrationRate.consume(1, now)
+            || !acceptPath(source, lane.sourceIpv4, lane.sourceUdpRegistered,
+                           lane.sourceUdpEndpoint, pathProven, now)) {
             return;
         }
         if (existingBinding != udpBindings.end()
@@ -3186,8 +3390,9 @@ void RelayService::State::processSpectatorRegister(
     if (it == lane.viewers.end()) return;
     ViewerState& viewer = it->second;
     if (!sameId(viewer.token, registration.token)
-        || source.sin_addr.s_addr != viewer.ipv4
-        || !viewer.registrationRate.consume(1, now)) {
+        || !viewer.registrationRate.consume(1, now)
+        || !acceptPath(source, viewer.ipv4, viewer.udpRegistered,
+                       viewer.udpEndpoint, pathProven, now)) {
         return;
     }
     if (existingBinding != udpBindings.end()
@@ -3230,7 +3435,8 @@ void RelayService::State::processSpectatorDetach(
 
     if (detach.party == SpectatorParty::Source) {
         if (!sameId(lane.sourceToken, detach.token)
-            || source.sin_addr.s_addr != lane.sourceIpv4) {
+            || !knownPath(source, lane.sourceIpv4, lane.sourceUdpRegistered,
+                          lane.sourceUdpEndpoint)) {
             return;
         }
         if (detach.viewerId != 0u) {
@@ -3247,7 +3453,8 @@ void RelayService::State::processSpectatorDetach(
     const auto it = lane.viewers.find(detach.viewerId);
     if (it == lane.viewers.end()) return;
     if (!sameId(it->second.token, detach.token)
-        || source.sin_addr.s_addr != it->second.ipv4) {
+        || !knownPath(source, it->second.ipv4, it->second.udpRegistered,
+                      it->second.udpEndpoint)) {
         return;
     }
     detachViewer(*room, detach.viewerId,
@@ -3467,6 +3674,130 @@ void RelayService::State::processSpectatorFrame(const uint8_t* const bytes,
     }
 }
 
+void RelayService::State::processRelayRecord(const uint8_t* const bytes,
+                                             const size_t length,
+                                             const uint16_t version,
+                                             const sockaddr_in& source,
+                                             const bool pathProven,
+                                             const uint64_t now) {
+    if (version == qnet::relay::kPathVersion) {
+        qnet::relay::PathCookie cookie{};
+        const uint8_t* registration = nullptr;
+        size_t registrationLength = 0;
+        uint16_t registrationVersion = 0;
+        if (qnet::relay::decodePathAnswer(
+                   bytes, length, cookie, registration, registrationLength)
+                != qnet::relay::DecodeError::None
+            || !qnet::relay::peekRelayVersion(
+                registration, registrationLength, registrationVersion)) {
+            ++metrics.drops;
+            return;
+        }
+        const bool proven = pathCookieValid(source, cookie, now);
+        if (proven) ++metrics.pathAnswers;
+        else ++metrics.pathRejects;
+        processRelayRecord(registration, registrationLength,
+                           registrationVersion, source, proven, now);
+        return;
+    }
+    if (version == qnet::relay::kVersion) {
+        Register registration{};
+        if (qnet::relay::decodeRegister(
+                bytes, length, registration)
+            == qnet::relay::DecodeError::None) {
+            processRegister(registration, source, pathProven, now);
+        }
+    } else if (version == qnet::relay::kSpectatorVersion) {
+        qnet::relay::SpectatorMessageKind kind{};
+        const qnet::relay::DecodeError spectatorKindError =
+            qnet::relay::inspectSpectatorMessageKind(
+                bytes, length, kind);
+        if (spectatorKindError
+                == qnet::relay::DecodeError::None
+            && kind
+                == qnet::relay::SpectatorMessageKind::Register) {
+            qnet::relay::SpectatorRegister registration{};
+            if (qnet::relay::decodeSpectatorRegister(
+                    bytes, length, registration)
+                == qnet::relay::DecodeError::None) {
+                processSpectatorRegister(registration, source, pathProven, now);
+            }
+        } else if (spectatorKindError
+                       == qnet::relay::DecodeError::None
+                   && kind
+            == qnet::relay::SpectatorMessageKind::Detach) {
+            qnet::relay::SpectatorDetach detach{};
+            if (qnet::relay::decodeSpectatorDetach(
+                    bytes, length, detach)
+                == qnet::relay::DecodeError::None) {
+                processSpectatorDetach(detach, source, now);
+            }
+        } else if (spectatorKindError
+                       != qnet::relay::DecodeError::None
+                   && qnet::relay::kSpectatorVersion
+                          == qnet::relay::kObservedVersion) {
+            // spectator v3 and the observed-endpoint extension share version 3: demux by kind
+            qnet::relay::ObservedRequest request{};
+            if (qnet::relay::decodeObservedRequest(
+                    bytes, length, request)
+                == qnet::relay::DecodeError::None) {
+                processObservedRequest(request, source, pathProven, now);
+            } else {
+                ++metrics.drops;
+            }
+        } else {
+            ++metrics.drops;
+        }
+    } else if (version == qnet::relay::kTopologyVersion) {
+        qnet::relay::TopologyMessageKind kind{};
+        const qnet::relay::DecodeError topologyKindError =
+            qnet::relay::inspectTopologyMessageKind(
+                bytes, length, kind);
+        if (topologyKindError == qnet::relay::DecodeError::None
+            && kind == qnet::relay::TopologyMessageKind::Hello) {
+            qnet::relay::TopologyHello topologyHello{};
+            if (qnet::relay::decodeTopologyHello(
+                    bytes, length, topologyHello)
+                == qnet::relay::DecodeError::None) {
+                processTopologyHelloDatagram(
+                    topologyHello, source, now);
+            }
+        } else if (topologyKindError
+                       == qnet::relay::DecodeError::None
+            && kind == qnet::relay::TopologyMessageKind::Register) {
+            qnet::relay::TopologyRegister registration{};
+            if (qnet::relay::decodeTopologyRegister(
+                    bytes, length, registration)
+                == qnet::relay::DecodeError::None) {
+                processTopologyRegister(registration, source, pathProven, now);
+            }
+        } else if (topologyKindError
+                       == qnet::relay::DecodeError::None
+                   && kind
+                       == qnet::relay::TopologyMessageKind::Detach) {
+            qnet::relay::TopologyDetach detach{};
+            if (qnet::relay::decodeTopologyDetach(
+                    bytes, length, detach)
+                == qnet::relay::DecodeError::None) {
+                processTopologyDetach(detach, source, now);
+            }
+        } else {
+            ++metrics.drops;
+        }
+    } else if (version == qnet::relay::kObservedVersion) {
+        qnet::relay::ObservedRequest request{};
+        if (qnet::relay::decodeObservedRequest(
+                bytes, length, request)
+            == qnet::relay::DecodeError::None) {
+            processObservedRequest(request, source, pathProven, now);
+        } else {
+            ++metrics.drops;
+        }
+    } else {
+        ++metrics.drops;
+    }
+}
+
 void RelayService::State::receiveUdp(const uint64_t now) {
     const uint32_t maximumReceivePackets =
         config.maximumUdpPacketsPerTurn * 2u
@@ -3514,102 +3845,8 @@ void RelayService::State::receiveUdp(const uint64_t now) {
                 continue;
             }
             ++unboundTurnPackets;
-            if (version == qnet::relay::kVersion) {
-                Register registration{};
-                if (qnet::relay::decodeRegister(
-                        bytes.data(), length, registration)
-                    == qnet::relay::DecodeError::None) {
-                    processRegister(registration, source, now);
-                }
-            } else if (version == qnet::relay::kSpectatorVersion) {
-                qnet::relay::SpectatorMessageKind kind{};
-                const qnet::relay::DecodeError spectatorKindError =
-                    qnet::relay::inspectSpectatorMessageKind(
-                        bytes.data(), length, kind);
-                if (spectatorKindError
-                        == qnet::relay::DecodeError::None
-                    && kind
-                        == qnet::relay::SpectatorMessageKind::Register) {
-                    qnet::relay::SpectatorRegister registration{};
-                    if (qnet::relay::decodeSpectatorRegister(
-                            bytes.data(), length, registration)
-                        == qnet::relay::DecodeError::None) {
-                        processSpectatorRegister(registration, source, now);
-                    }
-                } else if (spectatorKindError
-                               == qnet::relay::DecodeError::None
-                           && kind
-                    == qnet::relay::SpectatorMessageKind::Detach) {
-                    qnet::relay::SpectatorDetach detach{};
-                    if (qnet::relay::decodeSpectatorDetach(
-                            bytes.data(), length, detach)
-                        == qnet::relay::DecodeError::None) {
-                        processSpectatorDetach(detach, source, now);
-                    }
-                } else if (spectatorKindError
-                               != qnet::relay::DecodeError::None
-                           && qnet::relay::kSpectatorVersion
-                                  == qnet::relay::kObservedVersion) {
-                    // spectator v3 and the observed-endpoint extension share version 3: demux by kind
-                    qnet::relay::ObservedRequest request{};
-                    if (qnet::relay::decodeObservedRequest(
-                            bytes.data(), length, request)
-                        == qnet::relay::DecodeError::None) {
-                        processObservedRequest(request, source, now);
-                    } else {
-                        ++metrics.drops;
-                    }
-                } else {
-                    ++metrics.drops;
-                }
-            } else if (version == qnet::relay::kTopologyVersion) {
-                qnet::relay::TopologyMessageKind kind{};
-                const qnet::relay::DecodeError topologyKindError =
-                    qnet::relay::inspectTopologyMessageKind(
-                        bytes.data(), length, kind);
-                if (topologyKindError == qnet::relay::DecodeError::None
-                    && kind == qnet::relay::TopologyMessageKind::Hello) {
-                    qnet::relay::TopologyHello topologyHello{};
-                    if (qnet::relay::decodeTopologyHello(
-                            bytes.data(), length, topologyHello)
-                        == qnet::relay::DecodeError::None) {
-                        processTopologyHelloDatagram(
-                            topologyHello, source, now);
-                    }
-                } else if (topologyKindError
-                               == qnet::relay::DecodeError::None
-                    && kind == qnet::relay::TopologyMessageKind::Register) {
-                    qnet::relay::TopologyRegister registration{};
-                    if (qnet::relay::decodeTopologyRegister(
-                            bytes.data(), length, registration)
-                        == qnet::relay::DecodeError::None) {
-                        processTopologyRegister(registration, source, now);
-                    }
-                } else if (topologyKindError
-                               == qnet::relay::DecodeError::None
-                           && kind
-                               == qnet::relay::TopologyMessageKind::Detach) {
-                    qnet::relay::TopologyDetach detach{};
-                    if (qnet::relay::decodeTopologyDetach(
-                            bytes.data(), length, detach)
-                        == qnet::relay::DecodeError::None) {
-                        processTopologyDetach(detach, source, now);
-                    }
-                } else {
-                    ++metrics.drops;
-                }
-            } else if (version == qnet::relay::kObservedVersion) {
-                qnet::relay::ObservedRequest request{};
-                if (qnet::relay::decodeObservedRequest(
-                        bytes.data(), length, request)
-                    == qnet::relay::DecodeError::None) {
-                    processObservedRequest(request, source, now);
-                } else {
-                    ++metrics.drops;
-                }
-            } else {
-                ++metrics.drops;
-            }
+            processRelayRecord(
+                bytes.data(), length, version, source, false, now);
             continue;
         }
 
@@ -3972,6 +4209,7 @@ void RelayService::State::cleanupExpired(const uint64_t now) {
             staleRooms.emplace_back(entry.first,
                                     "maximum idle lifetime reached");
         } else if (!room.paired && !room.retainedSpectatorOnly
+            && !room.door
             && elapsedSince(now, room.createdMs) > config.pairTimeoutMs) {
             staleRooms.emplace_back(entry.first, "pair timeout");
         } else if (room.retainedSpectatorOnly
@@ -4062,7 +4300,8 @@ void RelayService::State::emitHealth(const bool final) {
         "conn=%u pending=%u ips=%u/%u player_in=%lluKiB player_out=%lluKiB "
         "spec_in=%lluKiB spec_out=%lluKiB drops=%llu(budget=%llu rate=%llu) "
         "rejects=%llu(ip=%llu cap=%llu grant=%llu expired=%llu replay=%llu "
-        "cross=%llu) observed=%llu/%llu p95=%lluus max=%lluus",
+        "cross=%llu) observed=%llu/%llu path=%llu/%llu/%llu doors=%llu/%llu "
+        "p95=%lluus max=%lluus",
         final ? " final" : "",
         static_cast<unsigned long long>(current.uptimeMs / 1000ull),
         paired,
@@ -4089,6 +4328,11 @@ void RelayService::State::emitHealth(const bool final) {
         static_cast<unsigned long long>(current.crossLaneRejects),
         static_cast<unsigned long long>(current.observedRequests),
         static_cast<unsigned long long>(current.observedRejects),
+        static_cast<unsigned long long>(current.pathChallenges),
+        static_cast<unsigned long long>(current.pathAnswers),
+        static_cast<unsigned long long>(current.pathRejects),
+        static_cast<unsigned long long>(current.doorVisits),
+        static_cast<unsigned long long>(current.doorRejects),
         static_cast<unsigned long long>(current.p95TurnMicros),
         static_cast<unsigned long long>(current.maxTurnMicros));
 }
@@ -4268,6 +4512,11 @@ bool RelayService::start(std::string& error) {
             BCRYPT_USE_SYSTEM_PREFERRED_RNG) >= 0) {
         std::memcpy(&s.roomTagSalt, salt.data(), sizeof(s.roomTagSalt));
     }
+    s.pathSecretReady = BCryptGenRandom(
+        nullptr,
+        s.pathSecret.data(),
+        static_cast<ULONG>(s.pathSecret.size()),
+        BCRYPT_USE_SYSTEM_PREFERRED_RNG) >= 0;
 
     s.started = true;
     s.draining = false;

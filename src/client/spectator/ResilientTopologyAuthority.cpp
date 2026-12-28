@@ -5451,7 +5451,9 @@ struct TopologyQsrControl::Impl {
             }
             return;
         }
+        // the spectator source opens a host-owned room and may still be on its way
         if (welcome.status == qnet::relay::TopologyStatus::RateLimited
+            || welcome.status == qnet::relay::TopologyStatus::RoomNotFound
             || welcome.status
                 == qnet::relay::TopologyStatus::AuthorityUnavailable) {
             resetRelayLane(nowMs, false);

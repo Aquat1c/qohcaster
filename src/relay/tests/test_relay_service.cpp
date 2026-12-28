@@ -13,16 +13,21 @@
 
 #include "../../net/Protocol.h"
 #include "../../net/RelayClient.h"
+#include "../../client/spectator/SpectatorRoute.h"
 #include "../../netplay/WireProtocol.h"
 #include "../../netplay/tests/TestHarness.h"
 #include "../../spectator/SpectatorGrant.h"
 #include "../../spectator/SpectatorProtocol.h"
+#include "../../spectator/SpectatorRelayAdapter.h"
+#include "../../spectator/TopologyRelayAdapter.h"
 
 #include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <functional>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
@@ -338,10 +343,12 @@ public:
         if (socket_ != INVALID_SOCKET) closesocket(socket_);
     }
 
-    bool open() {
+    bool open(const char* const localIpv4 = "127.0.0.1") {
         socket_ = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
         if (socket_ == INVALID_SOCKET) return false;
-        const sockaddr_in address = loopback(0);
+        sockaddr_in address = loopback(0);
+        if (InetPtonA(AF_INET, localIpv4, &address.sin_addr) != 1)
+            return false;
         if (::bind(socket_,
                    reinterpret_cast<const sockaddr*>(&address),
                    sizeof(address)) != 0) {
@@ -565,16 +572,19 @@ bool registerSource(RelayService& service,
                     const RegistrationToken& spectatorToken,
                     const uint64_t sessionId,
                     TcpClient& source,
-                    SpectatorWelcome& welcome) {
+                    SpectatorWelcome& welcome,
+                    const char* const localIpv4 = nullptr,
+                    const SpectatorAdmission admission =
+                        SpectatorAdmission::None) {
     SpectatorHello hello{};
     hello.room = room;
     hello.party = SpectatorParty::Source;
-    hello.admission = SpectatorAdmission::None;
+    hello.admission = admission;
     hello.sessionId = sessionId;
     hello.sourceToken = spectatorToken;
     std::vector<uint8_t> encoded;
     if (!qnet::relay::encodeSpectatorHello(hello, encoded)) return false;
-    if (!source.open(port)) return false;
+    if (!source.openFrom(port, localIpv4)) return false;
     if (!source.send(frameRecord(encoded))) return false;
     std::vector<uint8_t> body;
     if (!source.receiveRecord(service, body)) return false;
@@ -873,7 +883,8 @@ bool registerTopologyAuthority(RelayService& service,
                                const RegistrationToken& hostCapability,
                                const uint64_t sessionId,
                                TcpClient& authority,
-                               qnet::relay::TopologyWelcome& welcome) {
+                               qnet::relay::TopologyWelcome& welcome,
+                               const char* const localIpv4 = nullptr) {
     qnet::relay::TopologyHello hello{};
     hello.room = room;
     hello.party = qnet::relay::TopologyParty::Authority;
@@ -882,7 +893,7 @@ bool registerTopologyAuthority(RelayService& service,
     hello.authorityToken = hostCapability;
     std::vector<uint8_t> encoded;
     if (!qnet::relay::encodeTopologyHello(hello, encoded)) return false;
-    if (!authority.open(port)) return false;
+    if (!authority.openFrom(port, localIpv4)) return false;
     if (!authority.send(frameRecord(encoded))) return false;
     std::vector<uint8_t> body;
     if (!authority.receiveRecord(service, body)) return false;
@@ -3363,4 +3374,956 @@ QNP_TEST(relay_service_forged_topology_hello_replay_cannot_steal_token) {
 
     service.requestStop();
     service.drain();
+}
+
+namespace {
+
+void settle(RelayService& service, const int turns = 8) {
+    for (int turn = 0; turn < turns; ++turn) service.pumpOnce(0);
+}
+
+bool receiveChallenge(RelayService& service, UdpClient& udp,
+                      qnet::relay::PathCookie& cookie) {
+    std::vector<uint8_t> datagram;
+    return udp.receive(service, datagram)
+        && qnet::relay::decodePathChallenge(
+               datagram.data(), datagram.size(), cookie) == DecodeError::None;
+}
+
+bool receiveReady(RelayService& service, UdpClient& udp,
+                  qnet::relay::Ready& ready) {
+    std::vector<uint8_t> datagram;
+    return udp.receive(service, datagram)
+        && qnet::relay::decodeReady(datagram.data(), datagram.size(), ready)
+            == DecodeError::None;
+}
+
+std::vector<uint8_t> pathAnswer(const qnet::relay::PathCookie& cookie,
+                                const std::vector<uint8_t>& registration) {
+    std::vector<uint8_t> encoded;
+    qnet::relay::encodePathAnswer(cookie, registration, encoded);
+    return encoded;
+}
+
+uint32_t ipv4Of(const char* const text) {
+    in_addr address{};
+    InetPtonA(AF_INET, text, &address);
+    return address.s_addr;
+}
+
+struct RelayedSend {
+    UdpClient* socket = nullptr;
+    uint16_t relayPort = 0;
+    uint32_t sent = 0;
+};
+
+bool sendToRelay(void* const context, const qnet::Endpoint&,
+                 const void* const bytes, const size_t length) {
+    auto* const target = static_cast<RelayedSend*>(context);
+    ++target->sent;
+    const auto* const first = static_cast<const uint8_t*>(bytes);
+    return target->socket->sendTo(
+        target->relayPort, std::vector<uint8_t>(first, first + length));
+}
+
+}
+
+QNP_TEST(relay_binds_player_traffic_from_another_address_once_it_answers) {
+    resetClocks();
+    RelayService service;
+    std::string error;
+    QNP_REQUIRE(startTestService(service, testConfig(), error));
+    const uint16_t port = service.boundPort();
+    const RoomId room = testRoom(900);
+    PairedRoom player;
+    QNP_REQUIRE(pairRoom(service, port, room, player));
+
+    UdpClient clientUdp;
+    QNP_REQUIRE(clientUdp.open());
+    QNP_REQUIRE(clientUdp.sendTo(port, registerRecord(
+        room, RelayRole::Client, player.clientWelcome.registrationToken)));
+
+    UdpClient hostUdp;
+    QNP_REQUIRE(hostUdp.open("127.0.0.2"));
+    const std::vector<uint8_t> registration = registerRecord(
+        room, RelayRole::Host, player.hostWelcome.registrationToken);
+    QNP_REQUIRE(hostUdp.sendTo(port, registration));
+    qnet::relay::PathCookie cookie{};
+    QNP_REQUIRE(receiveChallenge(service, hostUdp, cookie));
+    QNP_CHECK(service.snapshot().pathChallenges == 1u);
+    std::vector<uint8_t> early;
+    QNP_CHECK(!clientUdp.receive(service, early, 8));
+
+    QNP_REQUIRE(hostUdp.sendTo(port, pathAnswer(cookie, registration)));
+    qnet::relay::Ready ready{};
+    QNP_REQUIRE(receiveReady(service, clientUdp, ready));
+    QNP_CHECK(ready.peer.ipv4 == ipv4Of("127.0.0.2"));
+    QNP_CHECK(ready.peer.port == hostUdp.port());
+    QNP_REQUIRE(receiveReady(service, hostUdp, ready));
+    QNP_CHECK(ready.peer.port == clientUdp.port());
+    QNP_CHECK(service.snapshot().pathAnswers == 1u);
+
+    const std::vector<uint8_t> hello = playerHelloDatagram(
+        0x7711ull, qnetplay::wire::SessionCookie{ 3u, 4u });
+    QNP_REQUIRE(!hello.empty());
+    QNP_REQUIRE(clientUdp.sendTo(port, hello));
+    std::vector<uint8_t> forwarded;
+    QNP_REQUIRE(hostUdp.receive(service, forwarded));
+    QNP_CHECK(forwarded == hello);
+
+    QNP_REQUIRE(hostUdp.sendTo(port, registration));
+    QNP_REQUIRE(receiveReady(service, hostUdp, ready));
+    QNP_CHECK(service.snapshot().pathChallenges == 1u);
+
+    service.requestStop();
+    service.drain();
+}
+
+QNP_TEST(relay_path_cookie_is_useless_from_any_other_endpoint_or_too_late) {
+    resetClocks();
+    RelayService service;
+    std::string error;
+    QNP_REQUIRE(startTestService(service, testConfig(), error));
+    const uint16_t port = service.boundPort();
+    const RoomId room = testRoom(901);
+    PairedRoom player;
+    QNP_REQUIRE(pairRoom(service, port, room, player));
+    UdpClient clientUdp;
+    QNP_REQUIRE(clientUdp.open());
+    const std::vector<uint8_t> clientRegistration = registerRecord(
+        room, RelayRole::Client, player.clientWelcome.registrationToken);
+    QNP_REQUIRE(clientUdp.sendTo(port, clientRegistration));
+    settle(service);
+
+    const std::vector<uint8_t> registration = registerRecord(
+        room, RelayRole::Host, player.hostWelcome.registrationToken);
+    UdpClient first;
+    QNP_REQUIRE(first.open("127.0.0.2"));
+    QNP_REQUIRE(first.sendTo(port, registration));
+    qnet::relay::PathCookie cookie{};
+    QNP_REQUIRE(receiveChallenge(service, first, cookie));
+
+    for (const char* const address : { "127.0.0.2", "127.0.0.3" }) {
+        UdpClient other;
+        QNP_REQUIRE(other.open(address));
+        QNP_REQUIRE(other.sendTo(port, pathAnswer(cookie, registration)));
+        qnet::relay::PathCookie own{};
+        QNP_REQUIRE(receiveChallenge(service, other, own));
+        QNP_CHECK(own != cookie);
+        g_monotonicMs += 1'000u;
+    }
+    QNP_CHECK(service.snapshot().pathAnswers == 0u);
+    QNP_CHECK(service.snapshot().pathRejects == 2u);
+    std::vector<uint8_t> nothing;
+    QNP_CHECK(!clientUdp.receive(service, nothing, 8));
+
+    UdpClient forger;
+    QNP_REQUIRE(forger.open("127.0.0.4"));
+    RegistrationToken wrong = player.hostWelcome.registrationToken;
+    wrong.low ^= 1u;
+    QNP_REQUIRE(forger.sendTo(
+        port, registerRecord(room, RelayRole::Host, wrong)));
+    QNP_CHECK(!forger.receive(service, nothing, 8));
+
+    for (int step = 0; step < 2; ++step) {
+        g_monotonicMs += 60'000u;
+        QNP_REQUIRE(clientUdp.sendTo(port, clientRegistration));
+        settle(service);
+    }
+    QNP_REQUIRE(first.sendTo(port, pathAnswer(cookie, registration)));
+    qnet::relay::PathCookie renewed{};
+    QNP_REQUIRE(receiveChallenge(service, first, renewed));
+    QNP_CHECK(renewed != cookie);
+    QNP_REQUIRE(first.sendTo(port, pathAnswer(renewed, registration)));
+    qnet::relay::Ready ready{};
+    QNP_REQUIRE(receiveReady(service, first, ready));
+
+    service.requestStop();
+    service.drain();
+}
+
+QNP_TEST(relay_udp_client_answers_the_challenge_without_waiting_a_retry) {
+    resetClocks();
+    RelayService service;
+    std::string error;
+    QNP_REQUIRE(startTestService(service, testConfig(), error));
+    const uint16_t port = service.boundPort();
+    const RoomId room = testRoom(902);
+    PairedRoom player;
+    QNP_REQUIRE(pairRoom(service, port, room, player));
+    UdpClient clientUdp;
+    QNP_REQUIRE(clientUdp.open());
+    QNP_REQUIRE(clientUdp.sendTo(port, registerRecord(
+        room, RelayRole::Client, player.clientWelcome.registrationToken)));
+    settle(service);
+
+    UdpClient hostUdp;
+    QNP_REQUIRE(hostUdp.open("127.0.0.2"));
+    qnet::relay::PairResult pair{};
+    pair.room = room;
+    pair.role = RelayRole::Host;
+    pair.token = player.hostWelcome.registrationToken;
+    pair.relayEndpoint.sa = loopback(port);
+    qnet::relay::RelayUdpClient relayed;
+    QNP_REQUIRE(relayed.configure(pair));
+    relayed.setDirectPunchEnabled(false);
+    RelayedSend sender{ &hostUdp, port };
+
+    uint64_t nowMs = 5'000u;
+    for (int turn = 0; turn < 6
+         && !(relayed.ready() && relayed.observedRegistration().valid);
+         ++turn, ++nowMs) {
+        QNP_REQUIRE(relayed.serviceWith(&sendToRelay, &sender, nowMs));
+        settle(service);
+        std::vector<uint8_t> datagram;
+        while (hostUdp.receive(service, datagram, 2)) {
+            relayed.handleInbound(datagram.data(), datagram.size(),
+                                  pair.relayEndpoint, nowMs);
+        }
+    }
+    QNP_CHECK(relayed.ready());
+    QNP_CHECK(relayed.stats().pathChallenges >= 1u);
+    QNP_CHECK(relayed.stats().invalidRelayControl == 0u);
+    QNP_CHECK(relayed.observedRegistration().observedPublic.sa.sin_addr.s_addr
+              == ipv4Of("127.0.0.2"));
+
+    service.requestStop();
+    service.drain();
+}
+
+QNP_TEST(relay_client_answers_a_flood_of_challenges_only_once) {
+    qnet::relay::PairResult pair{};
+    pair.room = testRoom(903);
+    pair.role = RelayRole::Client;
+    pair.token = RegistrationToken{ 11u, 12u };
+    pair.relayEndpoint.sa = loopback(14764);
+    qnet::relay::RelayUdpClient relayed;
+    QNP_REQUIRE(relayed.configure(pair));
+    uint32_t sent = 0;
+    const auto count = [](void* const context, const qnet::Endpoint&,
+                          const void*, size_t) {
+        ++*static_cast<uint32_t*>(context);
+        return true;
+    };
+    QNP_REQUIRE(relayed.serviceWith(count, &sent, 1'000u));
+    QNP_CHECK(sent == 1u);
+    for (uint64_t index = 1; index <= 50u; ++index) {
+        std::vector<uint8_t> challenge;
+        QNP_REQUIRE(qnet::relay::encodePathChallenge(
+            qnet::relay::PathCookie{ index, 9u }, challenge));
+        relayed.handleInbound(challenge.data(), challenge.size(),
+                              pair.relayEndpoint, 1'000u + index);
+        QNP_REQUIRE(relayed.serviceWith(count, &sent, 1'000u + index));
+    }
+    QNP_CHECK(sent == 2u);
+}
+
+QNP_TEST(relay_spectator_lane_follows_both_sides_to_another_address) {
+    resetClocks();
+    TestVerifier verifier;
+    RelayService service;
+    service.setSpectatorGrantVerifier(&verifier);
+    std::string error;
+    QNP_REQUIRE(startTestService(service, testConfig(), error));
+    const uint16_t port = service.boundPort();
+    const RoomId room = testRoom(904);
+    const uint64_t sessionId = 0x9040ull;
+    PairedRoom player;
+    QNP_REQUIRE(pairRoom(service, port, room, player));
+
+    TcpClient sourceTcp;
+    SpectatorWelcome sourceWelcome{};
+    QNP_REQUIRE(registerSource(
+        service, port, room, player.hostWelcome.spectatorRegistrationToken,
+        sessionId, sourceTcp, sourceWelcome, "127.0.0.5"));
+    QNP_REQUIRE(sourceWelcome.status == SpectatorStatus::Accepted);
+    qsp::RelaySourceBinding sourceBinding{};
+    sourceBinding.enabled = true;
+    sourceBinding.room = room;
+    sourceBinding.token = sourceWelcome.registrationToken;
+    sourceBinding.sourceGeneration = sourceWelcome.sourceGeneration;
+    sourceBinding.identity = spectatorIdentity(sessionId);
+    qsp::RelaySourceAdapter source;
+    QNP_REQUIRE(source.configure(sourceBinding));
+    UdpClient sourceUdp;
+    QNP_REQUIRE(sourceUdp.open("127.0.0.2"));
+
+    TcpClient viewerTcp;
+    SpectatorWelcome viewerWelcome{};
+    QNP_REQUIRE(admitViewer(service, port, room, sourceWelcome, 0x41u, 0x42u,
+                            sessionId, viewerTcp, viewerWelcome));
+    QNP_REQUIRE(viewerWelcome.status == SpectatorStatus::Accepted
+                || viewerWelcome.status == SpectatorStatus::Waiting);
+    qsp::RelayViewerBinding viewerBinding{};
+    viewerBinding.enabled = true;
+    viewerBinding.room = room;
+    viewerBinding.token = viewerWelcome.registrationToken;
+    viewerBinding.viewerId = 0x42u;
+    viewerBinding.sourceGeneration = sourceWelcome.sourceGeneration;
+    viewerBinding.identity = spectatorIdentity(sessionId);
+    qsp::RelayViewerAdapter viewer;
+    QNP_REQUIRE(viewer.configure(viewerBinding));
+    UdpClient viewerUdp;
+    QNP_REQUIRE(viewerUdp.open("127.0.0.3"));
+
+    bool sourceSawViewer = false;
+    for (uint64_t nowMs = 5'000u; nowMs < 5'006u; ++nowMs) {
+        std::vector<uint8_t> record;
+        if (source.encodeRegistration(nowMs, record))
+            QNP_REQUIRE(sourceUdp.sendTo(port, record));
+        if (viewer.encodeRegistration(nowMs, record))
+            QNP_REQUIRE(viewerUdp.sendTo(port, record));
+        settle(service);
+        std::vector<uint8_t> inner;
+        qsp::RelayVirtualEndpoint from{};
+        while (sourceUdp.receive(service, record, 2)) {
+            sourceSawViewer |= source.decodeInbound(
+                true, record.data(), record.size(), inner, from)
+                == qsp::RelaySourceIngress::Ready;
+        }
+        while (viewerUdp.receive(service, record, 2)) {
+            (void)viewer.decodeInbound(
+                true, record.data(), record.size(), inner);
+        }
+    }
+    QNP_CHECK(sourceSawViewer);
+    QNP_CHECK(viewer.ready());
+
+    const std::vector<uint8_t> frame = spectatorFrame(
+        SpectatorParty::Source, 0x42u, sourceWelcome.sourceGeneration,
+        sourceHeartbeat(sessionId, 1));
+    QNP_REQUIRE(sourceUdp.sendTo(port, frame));
+    std::vector<uint8_t> forwarded;
+    QNP_REQUIRE(receiveForwardedFrame(service, viewerUdp, forwarded));
+    QNP_CHECK(forwarded == frame);
+
+    std::vector<uint8_t> detach;
+    QNP_REQUIRE(viewer.encodeDetach(
+        qnet::relay::SpectatorDetachReason::ViewerRequested, detach));
+    UdpClient stranger;
+    QNP_REQUIRE(stranger.open("127.0.0.6"));
+    QNP_REQUIRE(stranger.sendTo(port, detach));
+    settle(service);
+    QNP_CHECK(service.snapshot().viewers == 1u);
+    QNP_REQUIRE(viewerUdp.sendTo(port, detach));
+    settle(service);
+    QNP_CHECK(service.snapshot().viewers == 0u);
+
+    service.requestStop();
+    service.drain();
+}
+
+QNP_TEST(relay_topology_lane_follows_both_sides_to_another_address) {
+    resetClocks();
+    TestTopologyVerifier verifier;
+    RelayService service;
+    service.setTopologyGrantVerifier(&verifier);
+    std::string error;
+    QNP_REQUIRE(startTestService(service, testConfig(), error));
+    const uint16_t port = service.boundPort();
+    const RoomId room = testRoom(905);
+    const uint64_t sessionId = 0x9050ull;
+    PairedRoom player;
+    QNP_REQUIRE(pairRoom(service, port, room, player));
+
+    TcpClient authorityTcp;
+    qnet::relay::TopologyWelcome authorityWelcome{};
+    QNP_REQUIRE(registerTopologyAuthority(
+        service, port, room, player.hostWelcome.spectatorRegistrationToken,
+        sessionId, authorityTcp, authorityWelcome, "127.0.0.5"));
+    QNP_REQUIRE(authorityWelcome.status
+                == qnet::relay::TopologyStatus::Accepted);
+    qsp::TopologyRelayAuthorityBinding authorityBinding{};
+    authorityBinding.enabled = true;
+    authorityBinding.room = room;
+    authorityBinding.token = authorityWelcome.registrationToken;
+    authorityBinding.authorityGeneration =
+        authorityWelcome.authorityGeneration;
+    qsp::TopologyRelayAuthorityAdapter authority;
+    QNP_REQUIRE(authority.configure(authorityBinding));
+    UdpClient authorityUdp;
+    QNP_REQUIRE(authorityUdp.open("127.0.0.2"));
+
+    TcpClient nodeTcp;
+    qnet::relay::TopologyWelcome nodeWelcome{};
+    QNP_REQUIRE(admitTopologyNode(service, port, room, authorityWelcome,
+                                  0x51u, 0x52u, sessionId, nodeTcp,
+                                  nodeWelcome));
+    qsp::TopologyRelayBinding nodeBinding{};
+    nodeBinding.enabled = true;
+    nodeBinding.room = room;
+    nodeBinding.token = nodeWelcome.registrationToken;
+    nodeBinding.nodeId = 0x52u;
+    nodeBinding.authorityGeneration = authorityWelcome.authorityGeneration;
+    qsp::TopologyRelayNodeAdapter node;
+    QNP_REQUIRE(node.configure(nodeBinding));
+    UdpClient nodeUdp;
+    QNP_REQUIRE(nodeUdp.open("127.0.0.3"));
+
+    bool authoritySawNode = false;
+    for (uint64_t nowMs = 5'000u; nowMs < 5'006u; ++nowMs) {
+        std::vector<uint8_t> record;
+        if (authority.encodeRegistration(nowMs, record))
+            QNP_REQUIRE(authorityUdp.sendTo(port, record));
+        if (node.encodeRegistration(nowMs, record))
+            QNP_REQUIRE(nodeUdp.sendTo(port, record));
+        settle(service);
+        std::vector<uint8_t> inner;
+        uint64_t nodeId = 0;
+        while (authorityUdp.receive(service, record, 2)) {
+            authoritySawNode |= authority.decodeInbound(
+                true, record.data(), record.size(), inner, nodeId)
+                == qsp::TopologyRelayIngress::Ready;
+        }
+        while (nodeUdp.receive(service, record, 2)) {
+            (void)node.decodeInbound(
+                true, record.data(), record.size(), inner);
+        }
+    }
+    QNP_CHECK(authoritySawNode);
+    QNP_CHECK(node.ready());
+
+    const std::vector<uint8_t> frame = topologyFrame(
+        qnet::relay::TopologyParty::Node, 0x52u,
+        authorityWelcome.authorityGeneration, qtaEnvelope(0x52u));
+    QNP_REQUIRE(nodeUdp.sendTo(port, frame));
+    std::vector<uint8_t> forwarded;
+    QNP_REQUIRE(receiveForwardedTopologyFrame(
+        service, authorityUdp, forwarded));
+    QNP_CHECK(forwarded == frame);
+
+    service.requestStop();
+    service.drain();
+}
+
+namespace {
+
+constexpr RegistrationToken kOwnerToken{ 0x0123ull, 0x4567ull };
+
+bool ownRoom(RelayService& service,
+             const uint16_t port,
+             const RoomId& room,
+             const RegistrationToken& token,
+             const uint64_t sessionId,
+             TcpClient& source,
+             SpectatorWelcome& welcome) {
+    return registerSource(service, port, room, token, sessionId, source,
+                          welcome, nullptr, SpectatorAdmission::Owner);
+}
+
+bool knockAtDoor(RelayService& service,
+                 const uint16_t port,
+                 const char* const from,
+                 const RelayRole role,
+                 const char* const hostIpv4,
+                 TcpClient& tcp,
+                 Welcome& welcome,
+                 const uint64_t tag = 0x7A61ull) {
+    qnet::relay::DoorHello hello{};
+    hello.tag = { tag, 1u };
+    hello.role = role;
+    hello.host = { ipv4Of(hostIpv4), 14762u };
+    std::vector<uint8_t> body;
+    return qnet::relay::encodeDoorHello(hello, body)
+        && tcp.openFrom(port, from)
+        && tcp.send(frameRecord(body))
+        && tcp.receiveRecord(service, body)
+        && qnet::relay::decodeWelcome(body.data(), body.size(), welcome)
+               == DecodeError::None
+        && welcome.room == hello.tag;
+}
+
+}
+
+QNP_TEST(relay_host_opens_its_own_spectator_room) {
+    resetClocks();
+    TestVerifier verifier;
+    TestTopologyVerifier topologyVerifier;
+    RelayService service;
+    service.setSpectatorGrantVerifier(&verifier);
+    service.setTopologyGrantVerifier(&topologyVerifier);
+    std::string error;
+    QNP_REQUIRE(startTestService(service, testConfig(), error));
+    const uint16_t port = service.boundPort();
+    const RoomId room = testRoom(910);
+    const uint64_t sessionId = 0x9100ull;
+
+    TcpClient sourceTcp;
+    SpectatorWelcome source{};
+    QNP_REQUIRE(ownRoom(service, port, room, kOwnerToken, sessionId,
+                        sourceTcp, source));
+    QNP_REQUIRE(source.status == SpectatorStatus::Accepted);
+    QNP_CHECK(service.snapshot().rooms == 1u);
+    QNP_CHECK(service.snapshot().spectatorRooms == 1u);
+
+    TcpClient viewerTcp;
+    SpectatorWelcome viewer{};
+    QNP_REQUIRE(admitViewer(service, port, room, source, 0x41u, 0x42u,
+                            sessionId, viewerTcp, viewer));
+    QNP_REQUIRE(viewer.status == SpectatorStatus::Waiting);
+
+    UdpClient sourceUdp;
+    UdpClient viewerUdp;
+    QNP_REQUIRE(sourceUdp.open());
+    QNP_REQUIRE(viewerUdp.open());
+    QNP_REQUIRE(bindSpectatorUdp(
+        service, port, room, SpectatorParty::Source, source.sourceGeneration,
+        source.registrationToken, 0u, sourceUdp));
+    QNP_REQUIRE(bindSpectatorUdp(
+        service, port, room, SpectatorParty::Viewer, source.sourceGeneration,
+        viewer.registrationToken, 0x42u, viewerUdp));
+    const std::vector<uint8_t> frame = spectatorFrame(
+        SpectatorParty::Source, 0x42u, source.sourceGeneration,
+        sourceHeartbeat(sessionId, 1));
+    QNP_REQUIRE(sourceUdp.sendTo(port, frame));
+    std::vector<uint8_t> forwarded;
+    QNP_REQUIRE(receiveForwardedFrame(service, viewerUdp, forwarded));
+    QNP_CHECK(forwarded == frame);
+
+    TcpClient publicTcp;
+    SpectatorWelcome refused{};
+    QNP_REQUIRE(admitPublicViewer(service, port, room, kOwnerToken, sessionId,
+                                  publicTcp, refused));
+    QNP_CHECK(refused.status == SpectatorStatus::GrantRejected);
+
+    TcpClient authorityTcp;
+    qnet::relay::TopologyWelcome authority{};
+    QNP_REQUIRE(registerTopologyAuthority(
+        service, port, room, kOwnerToken, sessionId, authorityTcp, authority));
+    QNP_CHECK(authority.status == qnet::relay::TopologyStatus::Accepted);
+    TcpClient strangerTcp;
+    QNP_REQUIRE(registerTopologyAuthority(
+        service, port, room, { 9u, 9u }, sessionId, strangerTcp, authority));
+    QNP_CHECK(authority.status
+              == qnet::relay::TopologyStatus::GrantRejected);
+
+    TcpClient playerTcp;
+    QNP_REQUIRE(playerTcp.open(port));
+    QNP_REQUIRE(playerTcp.send(playerHelloFrame(
+        room, LaneDomain::Player, RelayRole::Client)));
+    std::vector<uint8_t> body;
+    Welcome player{};
+    QNP_REQUIRE(playerTcp.receiveRecord(service, body));
+    QNP_REQUIRE(qnet::relay::decodeWelcome(body.data(), body.size(), player)
+                == DecodeError::None);
+    QNP_CHECK(player.status == WelcomeStatus::RoomFull);
+
+    g_monotonicMs += 100'000u;
+    settle(service);
+    QNP_CHECK(service.snapshot().rooms == 1u);
+
+    sourceTcp.close();
+    settle(service);
+    QNP_CHECK(service.snapshot().rooms == 0u);
+    QNP_CHECK(service.snapshot().spectatorRooms == 0u);
+    QNP_CHECK(viewerTcp.closedByPeer(service));
+    QNP_CHECK(authorityTcp.closedByPeer(service));
+
+    service.requestStop();
+    service.drain();
+}
+
+QNP_TEST(relay_owned_room_belongs_to_whoever_holds_its_token) {
+    resetClocks();
+    TestVerifier verifier;
+    RelayService service;
+    service.setSpectatorGrantVerifier(&verifier);
+    std::string error;
+    QNP_REQUIRE(startTestService(service, testConfig(), error));
+    const uint16_t port = service.boundPort();
+    const RoomId room = testRoom(911);
+    const uint64_t sessionId = 0x9110ull;
+
+    TcpClient first;
+    SpectatorWelcome welcome{};
+    QNP_REQUIRE(ownRoom(service, port, room, kOwnerToken, sessionId, first,
+                        welcome));
+    QNP_REQUIRE(welcome.status == SpectatorStatus::Accepted);
+    const uint32_t firstGeneration = welcome.sourceGeneration;
+
+    TcpClient thief;
+    QNP_REQUIRE(ownRoom(service, port, room, { 9u, 9u }, sessionId, thief,
+                        welcome));
+    QNP_CHECK(welcome.status == SpectatorStatus::GrantRejected);
+    QNP_CHECK(service.snapshot().spectatorRooms == 1u);
+
+    TcpClient second;
+    QNP_REQUIRE(ownRoom(service, port, room, kOwnerToken, sessionId, second,
+                        welcome));
+    QNP_CHECK(welcome.status == SpectatorStatus::Accepted);
+    QNP_CHECK(welcome.sourceGeneration == firstGeneration + 1u);
+    QNP_CHECK(first.closedByPeer(service));
+    settle(service);
+    QNP_CHECK(service.snapshot().rooms == 1u);
+    QNP_CHECK(service.snapshot().spectatorRooms == 1u);
+
+    PairedRoom players;
+    QNP_REQUIRE(pairRoom(service, port, testRoom(912), players));
+    TcpClient intruder;
+    QNP_REQUIRE(ownRoom(service, port, testRoom(912), kOwnerToken, sessionId,
+                        intruder, welcome));
+    QNP_CHECK(welcome.status == SpectatorStatus::GrantRejected);
+
+    service.requestStop();
+    service.drain();
+}
+
+QNP_TEST(relay_owned_rooms_respect_room_limits) {
+    for (const bool perAddress : { false, true }) {
+        resetClocks();
+        RelayService service;
+        std::string error;
+        RelayServiceConfig config = testConfig();
+        if (perAddress) config.maximumRoomsPerIp = 1u;
+        else config.maximumSpectatorRooms = 1u;
+        QNP_REQUIRE(startTestService(service, config, error));
+        const uint16_t port = service.boundPort();
+        TcpClient first;
+        TcpClient second;
+        SpectatorWelcome welcome{};
+        QNP_REQUIRE(ownRoom(service, port, testRoom(913), kOwnerToken, 7u,
+                            first, welcome));
+        QNP_CHECK(welcome.status == SpectatorStatus::Accepted);
+        QNP_REQUIRE(ownRoom(service, port, testRoom(914), kOwnerToken, 7u,
+                            second, welcome));
+        QNP_CHECK(welcome.status == SpectatorStatus::CapacityReached);
+        QNP_CHECK(service.snapshot().rooms == 1u);
+        service.requestStop();
+        service.drain();
+    }
+}
+
+QNP_TEST(relay_door_joins_a_viewer_to_the_host_at_that_address) {
+    resetClocks();
+    RelayService service;
+    std::string error;
+    QNP_REQUIRE(startTestService(service, testConfig(), error));
+    const uint16_t port = service.boundPort();
+
+    Welcome welcome{};
+    TcpClient early;
+    QNP_REQUIRE(knockAtDoor(service, port, "127.0.0.3", RelayRole::Client,
+                            "127.0.0.2", early, welcome));
+    QNP_CHECK(welcome.status == WelcomeStatus::RoomNotFound);
+
+    TcpClient host;
+    QNP_REQUIRE(knockAtDoor(service, port, "127.0.0.2", RelayRole::Host,
+                            "127.0.0.2", host, welcome, 0x11u));
+    QNP_CHECK(welcome.status == WelcomeStatus::Waiting);
+    g_monotonicMs += 3'600'000u;
+    settle(service);
+    QNP_CHECK(service.snapshot().rooms == 1u);
+
+    TcpClient viewer;
+    QNP_REQUIRE(knockAtDoor(service, port, "127.0.0.3", RelayRole::Client,
+                            "127.0.0.2", viewer, welcome, 0x22u));
+    QNP_CHECK(welcome.status == WelcomeStatus::Accepted);
+    std::vector<uint8_t> body;
+    QNP_REQUIRE(host.receiveRecord(service, body));
+    QNP_REQUIRE(qnet::relay::decodeWelcome(body.data(), body.size(), welcome)
+                == DecodeError::None);
+    QNP_CHECK(welcome.status == WelcomeStatus::Accepted);
+    QNP_CHECK((welcome.room == Id128{ 0x11u, 1u }));
+
+    TcpClient late;
+    QNP_REQUIRE(knockAtDoor(service, port, "127.0.0.4", RelayRole::Client,
+                            "127.0.0.2", late, welcome));
+    QNP_CHECK(welcome.status == WelcomeStatus::RoomFull);
+
+    const std::vector<uint8_t> question{ 1u, 2u, 3u };
+    const std::vector<uint8_t> answer{ 4u, 5u };
+    QNP_REQUIRE(viewer.send(frameRecord(question)));
+    QNP_REQUIRE(host.receiveRecord(service, body));
+    QNP_CHECK(body == question);
+    QNP_REQUIRE(host.send(frameRecord(answer)));
+    host.close();
+    QNP_REQUIRE(viewer.receiveRecord(service, body));
+    QNP_CHECK(body == answer);
+    QNP_CHECK(viewer.closedByPeer(service));
+    QNP_CHECK(service.snapshot().rooms == 0u);
+    QNP_CHECK(service.snapshot().doorVisits == 1u);
+
+    service.requestStop();
+    service.drain();
+}
+
+QNP_TEST(relay_door_only_opens_for_the_address_the_host_logs_in_from) {
+    for (const bool trustLan : { false, true }) {
+        resetClocks();
+        RelayService service;
+        std::string error;
+        RelayServiceConfig config = testConfig();
+        config.trustLanHosts = trustLan;
+        QNP_REQUIRE(startTestService(service, config, error));
+        const uint16_t port = service.boundPort();
+        TcpClient host;
+        Welcome welcome{};
+        QNP_REQUIRE(knockAtDoor(service, port, "127.0.0.4", RelayRole::Host,
+                                "203.0.113.9", host, welcome));
+        QNP_CHECK(welcome.status == (trustLan ? WelcomeStatus::Waiting
+                                              : WelcomeStatus::Rejected));
+        QNP_CHECK(service.snapshot().rooms == (trustLan ? 1u : 0u));
+        QNP_CHECK(service.snapshot().doorRejects == (trustLan ? 0u : 1u));
+        service.requestStop();
+        service.drain();
+    }
+
+    resetClocks();
+    RelayService service;
+    std::string error;
+    RelayServiceConfig config = testConfig();
+    config.spectatorLaneEnabled = false;
+    QNP_REQUIRE(startTestService(service, config, error));
+    TcpClient host;
+    Welcome welcome{};
+    QNP_REQUIRE(knockAtDoor(service, service.boundPort(), "127.0.0.2",
+                            RelayRole::Host, "127.0.0.2", host, welcome));
+    QNP_CHECK(welcome.status == WelcomeStatus::Rejected);
+    service.requestStop();
+    service.drain();
+}
+
+QNP_TEST(relay_door_client_pairs_and_carries_control_messages) {
+    resetClocks();
+    RelayService service;
+    std::string error;
+    QNP_REQUIRE(startTestService(service, testConfig(), error));
+    qnet::Endpoint relay{};
+    qnet::Endpoint hostAddress{};
+    QNP_REQUIRE(qnet::Endpoint::parse("127.0.0.1", service.boundPort(),
+                                      relay));
+    QNP_REQUIRE(qnet::Endpoint::parse("127.0.0.1", 14762u, hostAddress));
+
+    qnet::TcpConn hostConn;
+    qnet::relay::RelayPairClient host;
+    QNP_REQUIRE(host.beginDoor(hostConn, relay, hostAddress, RelayRole::Host,
+                               1000, &error));
+    for (int turn = 0; turn < 64
+         && host.lastStatus() != WelcomeStatus::Waiting; ++turn) {
+        service.pumpOnce(0);
+        QNP_REQUIRE(host.poll(hostConn, 1)
+                    == qnet::relay::PairPoll::Waiting);
+    }
+    qnet::TcpConn viewerConn;
+    qnet::relay::RelayPairClient viewer;
+    QNP_REQUIRE(viewer.beginDoor(viewerConn, relay, hostAddress,
+                                 RelayRole::Client, 1000, &error));
+    for (int turn = 0; turn < 64 && !(host.ready() && viewer.ready());
+         ++turn) {
+        service.pumpOnce(0);
+        (void)host.poll(hostConn, 1);
+        (void)viewer.poll(viewerConn, 1);
+    }
+    QNP_REQUIRE(host.ready());
+    QNP_REQUIRE(viewer.ready());
+
+    const uint8_t question = 0x5Au;
+    QNP_REQUIRE(viewerConn.sendMsg(qnet::MSG_CLIENT_INTENT, &question, 1u));
+    settle(service);
+    qnet::TcpConn::Received received;
+    QNP_REQUIRE(hostConn.recvMsgEx(received, 100) == qnet::TcpConn::Rs::Msg);
+    QNP_CHECK(received.type == qnet::MSG_CLIENT_INTENT);
+    QNP_CHECK(received.body == std::vector<uint8_t>{ question });
+
+    service.requestStop();
+    service.drain();
+}
+
+namespace {
+
+class RelayInBackground {
+public:
+    ~RelayInBackground() { stop(); }
+
+    bool start(const RelayServiceConfig& config, std::string& error) {
+        if (!startTestService(_service, config, error)) return false;
+        _thread = std::thread([this] {
+            while (!_stop.load()) _service.pumpOnce(5);
+        });
+        return true;
+    }
+
+    void stop() {
+        if (!_thread.joinable()) return;
+        _stop.store(true);
+        _thread.join();
+        _service.requestStop();
+        _service.drain();
+    }
+
+    uint16_t port() const { return _service.boundPort(); }
+
+private:
+    RelayService _service;
+    std::atomic<bool> _stop{false};
+    std::thread _thread;
+};
+
+class HostAtTheDoor {
+public:
+    using Serve = std::function<void(qnet::TcpConn&)>;
+
+    HostAtTheDoor(const qnet::Endpoint& relay, const qnet::Endpoint& host,
+                  Serve serve)
+        : _serve(std::move(serve)) {
+        _door.configure(relay, host);
+        _door.setOpen(true);
+        _thread = std::thread([this] {
+            while (!_stop.load()) {
+                _door.service(GetTickCount64());
+                _waiting.store(_door.waiting());
+                qnet::TcpConn visitor;
+                if (_door.takeVisitor(visitor)) {
+                    _serve(visitor);
+                    visitor.closeGraceful();
+                    ++_served;
+                }
+                Sleep(2);
+            }
+        });
+    }
+    ~HostAtTheDoor() {
+        _stop.store(true);
+        _thread.join();
+    }
+
+    bool waitUntilWaiting() const {
+        for (int turn = 0; turn < 2000 && !_waiting.load(); ++turn) Sleep(1);
+        return _waiting.load();
+    }
+    int served() const { return _served.load(); }
+
+private:
+    qnet::relay::HostDoor _door;
+    Serve _serve;
+    std::atomic<bool> _stop{false};
+    std::atomic<bool> _waiting{false};
+    std::atomic<int> _served{0};
+    std::thread _thread;
+};
+
+void answerSpectateVisitor(qnet::TcpConn& visitor,
+                           std::atomic<uint32_t>& intents) {
+    const qnet::VersionConfig version{ qnet::kProtocolVersion };
+    if (!visitor.sendMsg(qnet::MSG_VERSION_CONFIG, &version, sizeof(version)))
+        return;
+    qnet::TcpConn::Received received;
+    if (visitor.recvMsgEx(received, 2000) != qnet::TcpConn::Rs::Msg
+        || received.type != qnet::MSG_VERSION_CONFIG
+        || visitor.recvMsgEx(received, 2000) != qnet::TcpConn::Rs::Msg
+        || received.type != qnet::MSG_CLIENT_INTENT
+        || received.body.size() != sizeof(qnet::ClientIntent)) {
+        return;
+    }
+    qnet::ClientIntent intent{};
+    std::memcpy(&intent, received.body.data(), sizeof(intent));
+    intents.fetch_or(1u << intent.intent);
+    qnet::SpectateInfo info{};
+    info.state = qnet::SPECTATE_NO_MATCH;
+    if (intent.intent == qnet::INTENT_SPECTATE_RELEASE) {
+        info.state = qnet::SPECTATE_LIVE;
+        info.sessionId = intent.sessionId;
+        info.keyLow = intent.keyLow;
+        info.keyHigh = intent.keyHigh;
+        info.admissionState = qnet::SPECTATE_ADMISSION_RELEASED;
+    }
+    (void)visitor.sendMsg(qnet::MSG_SPECTATE_INFO, &info, sizeof(info));
+}
+
+}
+
+QNP_TEST(relay_door_reopens_for_every_visitor) {
+    resetClocks();
+    RelayInBackground service;
+    std::string error;
+    QNP_REQUIRE(service.start(testConfig(), error));
+    qnet::Endpoint relay{};
+    qnet::Endpoint hostAddress{};
+    QNP_REQUIRE(qnet::Endpoint::parse("127.0.0.1", service.port(), relay));
+    QNP_REQUIRE(qnet::Endpoint::parse("127.0.0.1", 14762u, hostAddress));
+
+    qnet::TcpConn visitor;
+    QNP_CHECK(qnet::relay::knockAtHostDoor(relay, hostAddress, 4000, nullptr,
+                                           visitor, error)
+              == qnet::relay::DoorKnock::NotHome);
+    {
+        HostAtTheDoor host(relay, hostAddress, [](qnet::TcpConn& conn) {
+            qnet::TcpConn::Received received;
+            if (conn.recvMsgEx(received, 2000) == qnet::TcpConn::Rs::Msg) {
+                (void)conn.sendMsg(received.type, received.body.data(),
+                                   received.body.size());
+            }
+        });
+        QNP_REQUIRE(host.waitUntilWaiting());
+        for (uint8_t turn = 1u; turn <= 3u; ++turn) {
+            qnet::TcpConn conn;
+            QNP_REQUIRE(qnet::relay::knockAtHostDoor(
+                            relay, hostAddress, 5000, nullptr, conn, error)
+                        == qnet::relay::DoorKnock::Paired);
+            QNP_REQUIRE(conn.sendMsg(qnet::MSG_CLIENT_INTENT, &turn, 1u));
+            qnet::TcpConn::Received received;
+            QNP_REQUIRE(conn.recvMsgEx(received, 2000)
+                        == qnet::TcpConn::Rs::Msg);
+            QNP_CHECK(received.body == std::vector<uint8_t>{ turn });
+        }
+        QNP_CHECK(host.served() >= 2);
+        QNP_CHECK(qnet::relay::knockAtHostDoor(
+                      relay, hostAddress, 5000, [] { return false; }, visitor,
+                      error)
+                  == qnet::relay::DoorKnock::Cancelled);
+    }
+    QNP_CHECK(qnet::relay::knockAtHostDoor(relay, hostAddress, 4000, nullptr,
+                                           visitor, error)
+              == qnet::relay::DoorKnock::NotHome);
+
+    service.stop();
+    QNP_CHECK(qnet::relay::knockAtHostDoor(relay, hostAddress, 1500, nullptr,
+                                           visitor, error)
+              == qnet::relay::DoorKnock::Unreachable);
+}
+
+QNP_TEST(relay_door_carries_the_viewers_whole_control_exchange) {
+    resetClocks();
+    RelayInBackground service;
+    std::string error;
+    QNP_REQUIRE(service.start(testConfig(), error));
+    qnet::Endpoint relay{};
+    qnet::Endpoint hostAddress{};
+    QNP_REQUIRE(qnet::Endpoint::parse("127.0.0.1", service.port(), relay));
+    QNP_REQUIRE(qnet::Endpoint::parse("127.0.0.1", 14762u, hostAddress));
+
+    std::atomic<uint32_t> intents{0u};
+    HostAtTheDoor host(relay, hostAddress, [&intents](qnet::TcpConn& conn) {
+        answerSpectateVisitor(conn, intents);
+    });
+    QNP_REQUIRE(host.waitUntilWaiting());
+
+    qclient::spectator::SpectateTarget target;
+    target.hostText = "127.0.0.1";
+    target.hostPort = 14762u;
+    target.sessionId = 77u;
+    target.keyLow = 5u;
+    target.keyHigh = 6u;
+    target.viewerId = 9u;
+    target.relayHostText = "127.0.0.1";
+    target.relayPort = service.port();
+    target.requestedRoute = qnet::SPECTATE_ROUTE_RELAY;
+    target.controlViaRelay = true;
+
+    std::unique_ptr<qclient::spectator::RouteIo> io =
+        qclient::spectator::makeSystemRouteIo();
+    QNP_REQUIRE(io != nullptr);
+    qclient::spectator::ControlAnswer answer{};
+    io->controlExchange(target, answer);
+    QNP_CHECK(answer.outcome == qclient::spectator::ControlOutcome::NoMatch);
+    QNP_CHECK(io->controlRelease(target, 9u, error));
+    QNP_CHECK(intents.load()
+              == ((1u << qnet::INTENT_SPECTATE)
+                  | (1u << qnet::INTENT_SPECTATE_RELEASE)));
+
+    target.hostPort = 14763u;
+    io->controlExchange(target, answer);
+    QNP_CHECK(answer.outcome
+              == qclient::spectator::ControlOutcome::Unreachable);
+    QNP_CHECK(!io->controlRelease(target, 9u, error));
 }

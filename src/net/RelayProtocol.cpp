@@ -727,7 +727,13 @@ bool isValidRouteKind(const SpectatorRouteKind route) {
 bool isValidSpectatorAdmission(const SpectatorAdmission admission) {
     return admission == SpectatorAdmission::None
         || admission == SpectatorAdmission::Grant
-        || admission == SpectatorAdmission::PublicToken;
+        || admission == SpectatorAdmission::PublicToken
+        || admission == SpectatorAdmission::Owner;
+}
+
+bool isSourceAdmission(const SpectatorAdmission admission) {
+    return admission == SpectatorAdmission::None
+        || admission == SpectatorAdmission::Owner;
 }
 
 bool isValidSpectatorStatus(const SpectatorStatus status) {
@@ -841,7 +847,7 @@ bool encodeSpectatorHello(const SpectatorHello& message,
             return false;
         }
     } else {
-        if (message.admission != SpectatorAdmission::None
+        if (!isSourceAdmission(message.admission)
             || !isValidId(message.sourceToken)
             || message.grantId != 0u
             || message.viewerId != 0u
@@ -941,7 +947,7 @@ DecodeError decodeSpectatorHello(const uint8_t* const bytes,
     } else {
         if (bytes[26u] != 0u)
             return DecodeError::BadReserved;
-        if (decoded.admission != SpectatorAdmission::None)
+        if (!isSourceAdmission(decoded.admission))
             return DecodeError::InvalidGrant;
         if (!isValidId(decoded.sourceToken))
             return DecodeError::InvalidToken;
@@ -1841,6 +1847,198 @@ bool hasTopologyFrameKind(const uint8_t* const bytes, const size_t length) {
         && readLe32(bytes + kMagicOffset) == kMagic
         && readLe16(bytes + kVersionOffset) == kTopologyVersion
         && bytes[kKindOffset] == kTopologyFrameKind;
+}
+
+namespace {
+
+constexpr size_t kPathCookieOffset = 8u;
+
+void encodePathPrefix(std::vector<uint8_t>& bytes,
+                      const PathMessageKind kind,
+                      const PathCookie& cookie) {
+    writeLe32(bytes.data() + kMagicOffset, kMagic);
+    writeLe16(bytes.data() + kVersionOffset, kPathVersion);
+    bytes[kKindOffset] = static_cast<uint8_t>(kind);
+    bytes[kHeaderReservedOffset] = 0u;
+    writeLe64(bytes.data() + kPathCookieOffset, cookie.low);
+    writeLe64(bytes.data() + kPathCookieOffset + 8u, cookie.high);
+}
+
+DecodeError decodePathPrefix(const uint8_t* const bytes,
+                             const size_t length,
+                             const PathMessageKind expected,
+                             PathCookie& cookie) {
+    if (bytes == nullptr || length < kHeaderSize)
+        return DecodeError::TooShort;
+    if (readLe32(bytes + kMagicOffset) != kMagic)
+        return DecodeError::BadMagic;
+    if (readLe16(bytes + kVersionOffset) != kPathVersion)
+        return DecodeError::BadVersion;
+    if (bytes[kKindOffset] != static_cast<uint8_t>(expected))
+        return DecodeError::BadKind;
+    if (length < kPathCookieOffset + 16u)
+        return DecodeError::BadLength;
+    if (bytes[kHeaderReservedOffset] != 0u)
+        return DecodeError::BadReserved;
+    const PathCookie decoded{
+        readLe64(bytes + kPathCookieOffset),
+        readLe64(bytes + kPathCookieOffset + 8u),
+    };
+    if (!isValidId(decoded))
+        return DecodeError::InvalidToken;
+    cookie = decoded;
+    return DecodeError::None;
+}
+
+}
+
+bool isPathRegistration(const uint8_t* const bytes, const size_t length) {
+    uint16_t version = 0;
+    if (!peekRelayVersion(bytes, length, version))
+        return false;
+    MessageKind player{};
+    SpectatorMessageKind spectator{};
+    ObservedMessageKind observed{};
+    TopologyMessageKind topology{};
+    return (inspectMessageKind(bytes, length, player) == DecodeError::None
+            && player == MessageKind::Register)
+        || (inspectSpectatorMessageKind(bytes, length, spectator)
+                == DecodeError::None
+            && spectator == SpectatorMessageKind::Register)
+        || (inspectObservedMessageKind(bytes, length, observed)
+                == DecodeError::None
+            && observed == ObservedMessageKind::Request)
+        || (inspectTopologyMessageKind(bytes, length, topology)
+                == DecodeError::None
+            && topology == TopologyMessageKind::Register);
+}
+
+bool encodePathChallenge(const PathCookie& cookie, std::vector<uint8_t>& out) {
+    if (!isValidId(cookie))
+        return false;
+    std::vector<uint8_t> encoded(kPathChallengeSize, 0u);
+    encodePathPrefix(encoded, PathMessageKind::Challenge, cookie);
+    out.swap(encoded);
+    return true;
+}
+
+DecodeError decodePathChallenge(const uint8_t* const bytes,
+                                const size_t length,
+                                PathCookie& out) {
+    PathCookie cookie{};
+    const DecodeError prefix = decodePathPrefix(
+        bytes, length, PathMessageKind::Challenge, cookie);
+    if (prefix != DecodeError::None)
+        return prefix;
+    if (length != kPathChallengeSize)
+        return DecodeError::BadLength;
+    out = cookie;
+    return DecodeError::None;
+}
+
+bool encodePathAnswer(const PathCookie& cookie,
+                      const std::vector<uint8_t>& registration,
+                      std::vector<uint8_t>& out) {
+    if (!isValidId(cookie)
+        || !isPathRegistration(registration.data(), registration.size())) {
+        return false;
+    }
+    std::vector<uint8_t> encoded(kPathAnswerPrefixSize, 0u);
+    encodePathPrefix(encoded, PathMessageKind::Answer, cookie);
+    encoded.insert(encoded.end(), registration.begin(), registration.end());
+    out.swap(encoded);
+    return true;
+}
+
+DecodeError decodePathAnswer(const uint8_t* const bytes,
+                             const size_t length,
+                             PathCookie& cookie,
+                             const uint8_t*& registration,
+                             size_t& registrationLength) {
+    PathCookie decoded{};
+    const DecodeError prefix = decodePathPrefix(
+        bytes, length, PathMessageKind::Answer, decoded);
+    if (prefix != DecodeError::None)
+        return prefix;
+    if (!isPathRegistration(bytes + kPathAnswerPrefixSize,
+                            length - kPathAnswerPrefixSize)) {
+        return DecodeError::BadKind;
+    }
+    cookie = decoded;
+    registration = bytes + kPathAnswerPrefixSize;
+    registrationLength = length - kPathAnswerPrefixSize;
+    return DecodeError::None;
+}
+
+bool PathResponder::consume(const uint8_t* const bytes, const size_t length) {
+    PathCookie cookie{};
+    if (decodePathChallenge(bytes, length, cookie) != DecodeError::None)
+        return false;
+    _cookie = cookie;
+    // one prompt answer per timed registration, or a forged challenge stream sets our send rate
+    _answerDue = !_answered;
+    return true;
+}
+
+void PathResponder::wrap(std::vector<uint8_t>& registration) const {
+    std::vector<uint8_t> answer;
+    if (isValidId(_cookie)
+        && encodePathAnswer(_cookie, registration, answer)) {
+        registration.swap(answer);
+    }
+}
+
+void PathResponder::noteSent(const bool timed) {
+    _answered = !timed;
+    _answerDue = false;
+}
+
+bool encodeDoorHello(const DoorHello& message, std::vector<uint8_t>& out) {
+    if (!isValidId(message.tag) || !isValidRole(message.role)
+        || !isValidEndpoint(message.host)) {
+        return false;
+    }
+    std::vector<uint8_t> encoded(kDoorHelloSize, 0u);
+    writeLe32(encoded.data() + kMagicOffset, kMagic);
+    writeLe16(encoded.data() + kVersionOffset, kDoorVersion);
+    encoded[kKindOffset] = kDoorHelloKind;
+    writeLe64(encoded.data() + 8u, message.tag.low);
+    writeLe64(encoded.data() + 16u, message.tag.high);
+    encoded[24u] = static_cast<uint8_t>(message.role);
+    writeLe16(encoded.data() + 26u, message.host.port);
+    writeLe32(encoded.data() + 28u, message.host.ipv4);
+    out.swap(encoded);
+    return true;
+}
+
+DecodeError decodeDoorHello(const uint8_t* const bytes,
+                            const size_t length,
+                            DoorHello& out) {
+    if (bytes == nullptr || length < kHeaderSize)
+        return DecodeError::TooShort;
+    if (readLe32(bytes + kMagicOffset) != kMagic)
+        return DecodeError::BadMagic;
+    if (readLe16(bytes + kVersionOffset) != kDoorVersion)
+        return DecodeError::BadVersion;
+    if (bytes[kKindOffset] != kDoorHelloKind)
+        return DecodeError::BadKind;
+    if (length != kDoorHelloSize)
+        return DecodeError::BadLength;
+    if (bytes[kHeaderReservedOffset] != 0u || bytes[25u] != 0u)
+        return DecodeError::BadReserved;
+    DoorHello decoded{};
+    decoded.tag = { readLe64(bytes + 8u), readLe64(bytes + 16u) };
+    decoded.role = static_cast<RelayRole>(bytes[24u]);
+    decoded.host.port = readLe16(bytes + 26u);
+    decoded.host.ipv4 = readLe32(bytes + 28u);
+    if (!isValidId(decoded.tag))
+        return DecodeError::InvalidRoom;
+    if (!isValidRole(decoded.role))
+        return DecodeError::BadRole;
+    if (!isValidEndpoint(decoded.host))
+        return DecodeError::InvalidEndpoint;
+    out = decoded;
+    return DecodeError::None;
 }
 
 }

@@ -14,6 +14,8 @@ constexpr size_t kHeaderSize = 8u;
 constexpr uint16_t kSpectatorVersion = 3u;
 constexpr uint16_t kObservedVersion = 3u;
 constexpr uint16_t kTopologyVersion = 4u;
+constexpr uint16_t kPathVersion = 5u;
+constexpr uint16_t kDoorVersion = 6u;
 
 constexpr uint8_t kTcpEnvelopeType = 0x70u;
 
@@ -167,6 +169,7 @@ enum class SpectatorAdmission : uint8_t {
     None = 0,
     Grant = 1,
     PublicToken = 2,
+    Owner = 3,
 };
 
 enum class SpectatorRouteKind : uint8_t {
@@ -539,5 +542,59 @@ bool encodeSpectatorDetach(const SpectatorDetach& message,
 DecodeError decodeSpectatorDetach(const uint8_t* bytes,
                                   size_t length,
                                   SpectatorDetach& out);
+
+enum class PathMessageKind : uint8_t {
+    Challenge = 0x40,
+    Answer = 0x41,
+};
+
+using PathCookie = Id128;
+
+constexpr size_t kPathChallengeSize = 24u;
+constexpr size_t kPathAnswerPrefixSize = 24u;
+
+bool isPathRegistration(const uint8_t* bytes, size_t length);
+
+bool encodePathChallenge(const PathCookie& cookie, std::vector<uint8_t>& out);
+DecodeError decodePathChallenge(const uint8_t* bytes,
+                                size_t length,
+                                PathCookie& out);
+
+bool encodePathAnswer(const PathCookie& cookie,
+                      const std::vector<uint8_t>& registration,
+                      std::vector<uint8_t>& out);
+DecodeError decodePathAnswer(const uint8_t* bytes,
+                             size_t length,
+                             PathCookie& cookie,
+                             const uint8_t*& registration,
+                             size_t& registrationLength);
+
+class PathResponder {
+public:
+    void reset() { *this = PathResponder{}; }
+    bool consume(const uint8_t* bytes, size_t length);
+    bool answerDue() const { return _answerDue; }
+    void wrap(std::vector<uint8_t>& registration) const;
+    void noteSent(bool timed);
+
+private:
+    PathCookie _cookie{};
+    bool _answerDue = false;
+    bool _answered = false;
+};
+
+constexpr uint8_t kDoorHelloKind = 0x50u;
+constexpr size_t kDoorHelloSize = 32u;
+
+struct DoorHello {
+    Id128 tag{};
+    RelayRole role = RelayRole::Client;
+    Ipv4Endpoint host{};
+};
+
+bool encodeDoorHello(const DoorHello& message, std::vector<uint8_t>& out);
+DecodeError decodeDoorHello(const uint8_t* bytes,
+                            size_t length,
+                            DoorHello& out);
 
 }

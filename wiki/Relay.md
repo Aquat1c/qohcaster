@@ -38,7 +38,7 @@ Every option accepts `--name value` and `--name=value`. Repeating an option is a
 |---|---|
 | Endpoint | `--bind` numeric IPv4 (0.0.0.0), `--port` TCP and UDP port (14764) |
 | Player lane | `--max-rooms` 1..4096 (256), `--max-connections-per-ip` 1..1024 (8), `--max-rooms-per-ip` 1..4096 (16) |
-| Spectator lane | `--spectator` / `--no-spectator` (on), `--max-spectator-rooms` 0..4096 (64), `--max-viewers` 1..65535 (512), `--max-viewers-per-room` 1..1024 (32), `--max-viewers-per-ip` 1..1024 (4), `--max-grant-lifetime` seconds 1..86400 (300), `--spectator-registration-timeout-ms` 100..120000 (15000) |
+| Spectator lane | `--spectator` / `--no-spectator` (on), `--max-spectator-rooms` 0..4096 (64), `--max-viewers` 1..65535 (512), `--max-viewers-per-room` 1..1024 (32), `--max-viewers-per-ip` 1..1024 (4), `--max-grant-lifetime` seconds 1..86400 (300), `--spectator-registration-timeout-ms` 100..120000 (15000), `--trust-lan-hosts` (off), see [The host's door](#the-hosts-door) |
 | Topology lane | `--topology` / `--no-topology` (on), `--max-topology-rooms` 0..4096 (64), `--max-topology-nodes` 1..65535 (512), `--max-topology-nodes-per-room` 1..1024 (32), `--max-topology-nodes-per-ip` 1..1024 (4) |
 | Budgets | `--room-kib` per-room UDP KiB/s (512), `--viewer-kib` (256), `--tcp-kib` per connection (512), `--room-packets-per-second` (600), `--viewer-packets-per-second` (400), `--registrations-per-second` (4), `--connections-per-ip-per-second` (8) |
 | Fair scheduling | `--udp-packets-per-turn` (512), `--room-packets-per-turn` (64), `--room-kib-per-turn` (96), `--accepts-per-turn` (32), `--poll-interval-ms` (100) |
@@ -80,11 +80,23 @@ On the client side ([RelayClient.h](../src/net/RelayClient.h)), `RelayPairClient
 
 ### UDP registration
 
-- Each role registers its UDP socket with a Register datagram naming the room, the role and that role's server-issued 128-bit registration token. The token is the capability. The relay also requires the datagram to come from the same address as that role's control connection, so an unrelated host cannot claim the mapping.
+- Each role registers its UDP socket with a Register datagram naming the room, the role and that role's server-issued 128-bit registration token. The token is the capability. A datagram from the same address as that role's control connection binds at once. One from any other address first has to prove that it can receive there, see [Game traffic from another address](#game-traffic-from-another-address).
 - When both peers are bound the relay sends each a Ready with the other peer's NAT-observed endpoint. The client authenticates a Ready by its source (the pinned relay endpoint) and the echoed registration token; the codec does not.
-- A wrong token, wrong source, unknown room or rate-limited request gets no reply at all.
+- A wrong token, unknown room or rate-limited request gets no reply at all.
 - `RelayUdpClient` sends Register every 500 ms until Ready, then one-byte direct punch packets at the mapped peer every 125 ms (the first one immediately) and no more Register packets. An attempt is recorded even when the send fails, so a per-frame caller honours the interval. A diagnostic forced-relay mode still registers but sends no punch.
 - Only relay control magic from the pinned relay endpoint enters the control decoder. Raw relayed player datagrams from that endpoint are returned as not handled.
+
+### Game traffic from another address
+
+Some networks send a player's TCP and UDP out through different public addresses: carrier NAT with an address pool, two internet lines, a proxy that carries only one of the two. The relay serves these players, on every lane.
+
+- The control connection proves its address by completing the TCP handshake. A UDP source address proves nothing by itself: a token holder could write someone else's address into the packet and have the relay send the other player's traffic there.
+- A registration with a correct token from a new address therefore gets a Challenge with a 128-bit cookie, sent to that address, and binds nothing. The client puts its next registration behind the cookie (Answer). Only someone who can read packets at the claimed address knows the cookie.
+- The cookie is an HMAC over the source address, the source port and the current minute, under a secret drawn at start. The relay keeps no state for an unproven address. A cookie is good for the current minute and the one before.
+- The Challenge (24 bytes) is smaller than the smallest registration, so it cannot be used to amplify traffic, and the registration rate limit applies before it is sent.
+- An endpoint that is already bound refreshes without a new cookie. The login address never needs one.
+- The answer is sent at once, so the detour costs one round trip. A client sends at most one such prompt answer per timed registration, so forged Challenges cannot raise its send rate.
+- A client that predates the exchange drops the record and stays unbound.
 
 ### Forwarding
 
@@ -98,7 +110,7 @@ The room binds on the client's strict Hello: the link's initiator is the client,
 
 The relay is the only party that sees how a peer's UDP socket looks from the internet. The observed-endpoint extension (record version 3, kinds disjoint from the spectator kinds) returns that view, so hosting does not depend on an outbound HTTPS lookup of the public address.
 
-- `ObservedRequest` authenticates exactly like Register (room, role, registration token, same source as the control connection) and performs the same binding, so it also completes the ordinary punch exchange when both peers are bound.
+- `ObservedRequest` authenticates exactly like Register (room, role, registration token, address check) and performs the same binding, so it also completes the ordinary punch exchange when both peers are bound.
 - The answer goes only to the requesting endpoint and echoes only that role's token. The other peer holds a different token, so it can neither read nor forge the address.
 - A refused request gets no record at all.
 - On the client, discovery is on automatically for a player-lane host registration, the only party that needs its own public mapping. It sends a request every 500 ms, at most 6 times (about 3 s). An older relay drops the versioned record, so the spent budget becomes an explicit "this relay cannot report your public address" (`observedDiscoveryExhausted`).
@@ -113,10 +125,24 @@ One host source registers per room. Each viewer is admitted separately with its 
 
 ### Source
 
-- The source proves it is the paired host by presenting the spectator registration token from its player Welcome, from the same address as its player control connection. A player registration token is not accepted here, and the spectator token cannot register a player.
+- In a player room the source proves it is the paired host by presenting the spectator registration token from its player Welcome, from the same address as its player control connection. A player registration token is not accepted here, and the spectator token cannot register a player.
 - An Accepted source welcome carries a 32-byte HMAC-SHA256 grant key for this source generation. The key goes only to the authenticated source. It never travels toward a viewer and is never logged.
 - A new registration supersedes the old generation; every viewer admitted under the old one is detached explicitly.
 - A spectator admission is a control-only TCP exchange. Any byte after the Hello is treated as an attempt to tunnel through the lane.
+
+### A room of the host's own
+
+Two players who connect directly have no player room, but some of their viewers may still need the relay. The host's source then opens a room itself.
+
+- The source Hello carries the admission kind Owner, a random room id and a random 128-bit owner token. If the room does not exist, the relay creates it for the spectator and topology lanes only and remembers the token. It counts against the room quota of that address and against `--max-spectator-rooms`.
+- Whoever holds the owner token owns the room. The same token may register again and supersedes the old source, which is how a source recovers after an outage. Another token is refused.
+- An Owner Hello never takes over a player room, and an ordinary source Hello never enters an owner room.
+- Viewers are admitted by the host's grants only. The room has no public access token.
+- The room closes with its source. Nothing is retained.
+- The topology authority enrolls in it with the owner token.
+- The id and the token travel to the relay over plain TCP, like every other relay credential.
+
+The host opens such a room only when a traffic relay is configured, the players are direct and spectating is available. It gives up on the room when the random source is degraded, because the token is the only proof of ownership.
 
 ### Viewer
 
@@ -142,13 +168,30 @@ The player lane needs no envelope, but the spectator lane fans one source out to
 
 ### Retention
 
-Player and spectator lifetimes are independent. When either player control stream ends, both player leases and their UDP bindings are discarded, but the room capability and the source and viewer leases stay until the retained source closes or misses its refresh deadline. A retained-only room accepts no replacement source: its player authentication state is gone, so nothing can prove host ownership.
+Player and spectator lifetimes are independent. When either player control stream ends, both player leases and their UDP bindings are discarded, but the room capability and the source and viewer leases stay until the retained source closes or misses its refresh deadline. A retained-only player room accepts no replacement source: its player authentication state is gone, so nothing can prove host ownership. In [a room of the host's own](#a-room-of-the-hosts-own) the owner token still can.
+
+## The host's door
+
+A viewer talks to the host before it can watch: it asks what is running and gets its grant. When the players are direct, that conversation goes to the host's own address, and a viewer who cannot reach that address by dialling or punching would never get as far as the relay's spectator lane. The door carries exactly this conversation.
+
+- The host keeps one TCP connection waiting at the relay under the address it shares. A viewer who only knows that address knocks there. The relay pairs the two and proxies the control stream like a player room, then the host opens the door again for the next visitor.
+- The door Hello (32 bytes, TCP only) names a role, the host's address and port, and a random tag. The relay derives the room from its own secret and that address. It answers with the caller's tag, never with the room, so a visitor cannot occupy the room by naming its id.
+- A host may wait only for the IPv4 address it logs in from. The port is not checked, so two people behind one shared public address can claim each other's port. A false claim can answer visitors in the other host's place. It cannot sign grants for the real host's source or read its match.
+- A host on the relay's own network logs in from a private address and shares a public one, so the check cannot hold for it. `--trust-lan-hosts` lets private and loopback logins claim any address. Leave it off on a relay that strangers can reach over its local network.
+- Answers: paired, RoomNotFound (that host is not waiting), RoomFull (another visitor is at the door), Rejected (the address is not the caller's, or the spectator lane is off).
+- A waiting host is exempt from the 60 s pair timeout. The door ends with the host's connection.
+
+Client side ([RelayClient.h](../src/net/RelayClient.h)):
+
+- `HostDoor` keeps the host's side open. The connect runs on its own thread, the rest is polled. It retries from 250 ms up to 30 s, waits 60 s after a refusal, and sends TCP keepalives so that a dead connection is noticed. The caster opens the door only while a match is live, spectating is not disabled and the spectator source is registered at the relay.
+- `knockAtHostDoor` is the visitor's side. An absent host is asked again for up to 2.5 s, because the door is closed for a moment after every visitor. A busy one is asked again until the caller's budget ends.
+- The host cannot see a door visitor's own address. The per-address viewer limit and the source's punching do not apply to it; the total viewer limit does.
 
 ## The topology lane
 
 The topology lane carries the resilient spectator control plane (a signed control envelope around a control datagram) for enrolled nodes whose direct route to the host authority is unavailable. It has its own namespace and credentials.
 
-- The authority is the live game host. It enrolls with the spectator registration token from its player Welcome, from the same address as its player control connection, and receives a fresh per-generation topology grant key. Re-enrollment supersedes the old generation and detaches its nodes.
+- The authority is the live game host. It enrolls with the spectator registration token from its player Welcome, from the same address as its player control connection, or with the owner token in a room of the host's own, and receives a fresh per-generation topology grant key. Re-enrollment supersedes the old generation and detaches its nodes.
 - Each node is admitted with an authority-signed, single-use HMAC grant naming its exact node id. There is no bearer or public admission: enrollment is always an explicit authority decision. The MAC is verified through `TopologyGrantVerifier`; expiry uses the service's injectable wall clock. A node welcome never carries the grant key.
 - Node admission is transport-neutral. The injected game runtime owns no TCP stack, so a node may redeem its grant over UDP; the answer goes only to the exact source that presented it. UDP has no delivery guarantee, so an exact retransmission of an already redeemed grant at the same generation returns the same lease, not a replay refusal and not a second token. An authority Hello is never honoured over UDP.
 - The relay never holds a topology credential. Envelope authentication is end to end. `inspectTopologyControlDatagram` validates only public shape: the envelope prefix and a fully decodable inner control datagram. The envelope's own node id is cross-checked against the admitted binding. Node frames name the sending node; authority frames name the destination node.
@@ -181,7 +224,7 @@ Elapsed time is computed so it cannot wrap. A service turn captures the time onc
 
 - No secret reaches a log line. Registration tokens, viewer access tokens, grant MACs, grant keys and session cookies are never formatted. Room ids are join capabilities too, so a room appears as a per-service ordinal plus a salted, non-invertible 32-bit tag.
 - The log file rotates over a fixed number of generations with a bounded total size. Nothing is written past the last generation.
-- A health line is emitted every metrics interval. The same summary is available on demand, along with a metrics snapshot: rooms, connections, viewers, nodes, tracked addresses, per-lane bytes, observed-endpoint answers and refusals, and the time spent inside pump turns over a recent window (the poll wait is not counted).
+- A health line is emitted every metrics interval. The same summary is available on demand, along with a metrics snapshot: rooms, connections, viewers, nodes, tracked addresses, per-lane bytes, observed-endpoint answers and refusals (`observed=`), address checks sent, passed and failed (`path=`), door visits and refusals (`doors=`), and the time spent inside pump turns over a recent window (the poll wait is not counted).
 
 ## Record families
 
@@ -192,6 +235,8 @@ Elapsed time is computed so it cannot wrap. A service turn captures the time onc
 | Player | 1 | Hello 1, Welcome 2, Register 3, Ready 4 | 28, 80, 48, 52 |
 | Observed endpoint | 3 | request and answer (0x30, 0x31) | 48, 56 |
 | Spectator | 3 | Hello 0x11, Welcome 0x12, Register 0x13, Ready 0x14, Detach 0x15; data frame 0x16 | 112, 112, 64, 72, 64; frame header 24 |
+| Address check | 5 | Challenge 0x40, Answer 0x41 (UDP) | 24; 24 plus the wrapped registration |
+| Door | 6 | Hello 0x50 (TCP) | 32 |
 | Topology | 4 | Hello 0x20, Welcome 0x21, Register 0x22, Ready 0x23, Detach 0x24; data frame 0x25 | 100, 104, 56, 64, 64; frame header 24 |
 
 - A relay or client that predates an extension fails its version check and drops the record. An unsupported extension is an explicit failure, never a misreading.

@@ -154,6 +154,7 @@ struct SpectateTarget {
     qnet::relay::RegistrationToken relayViewerAccessToken{};
     bool allowRelayFallback = true;
     bool allowPunch = true;
+    bool controlViaRelay = false;
 
     uint8_t requestedRoute = 0;
 

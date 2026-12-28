@@ -31,6 +31,7 @@ enum class RelayViewerIngress : uint8_t {
     Ready = 3,
     Detached = 4,
     Rejected = 5,
+    Challenged = 6,
 };
 
 class RelayViewerAdapter {
@@ -66,7 +67,10 @@ public:
                       std::vector<uint8_t>& out) const;
 
 private:
+    bool timedRegistrationDue(uint64_t nowMs) const;
+
     RelayViewerBinding _binding{};
+    qnet::relay::PathResponder _path{};
     bool _ready = false;
     bool _detached = false;
     uint32_t _registrationAttempts = 0;
@@ -74,6 +78,8 @@ private:
 };
 
 constexpr uint64_t kRelaySourceRegistrationRefreshMs = 20'000;
+constexpr uint64_t kRelaySourcePathRetryMs = 500;
+constexpr uint32_t kRelaySourcePathRetries = 4;
 constexpr uint32_t kRelayVirtualIpv4BE = 0xFEFFFFEFu;
 
 struct RelaySourceBinding {
@@ -102,6 +108,7 @@ enum class RelaySourceIngress : uint8_t {
     Ready = 3,
     Detached = 4,
     Rejected = 5,
+    Challenged = 6,
 };
 
 class RelaySourceAdapter {
@@ -144,6 +151,8 @@ private:
     void removeViewer(uint64_t viewerId);
 
     RelaySourceBinding _binding{};
+    qnet::relay::PathResponder _path{};
+    uint32_t _pathRetries = 0;
     std::vector<ViewerRoute> _viewers;
     uint16_t _nextVirtualPort = 1;
     uint64_t _lastRegistrationMs = 0;

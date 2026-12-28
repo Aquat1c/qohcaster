@@ -208,7 +208,9 @@ Some NATs assign the host's advertised public port to the source socket after it
 
 ### Source relay lease
 
-A player session paired through the integrated relay can register the sidecar as the authoritative spectator source. The source token and the resulting grant key are capabilities and are never logged.
+The host's sidecar can register at the integrated relay as the authoritative spectator source. When the players are paired through the relay it uses their room and the source token from the host's Welcome. When they are direct and a relay is configured it opens [a room of its own](Relay.md#a-room-of-the-hosts-own) (`SourceRelayConfig::ownRoom`). The source token and the resulting grant key are capabilities and are never logged.
+
+- The sidecar status says whether the source is registered (`relaySourceReady`) and whether the relay has been given up for good (`relaySourceGone`). The host opens its door at the relay only in the first case. In the second it stops naming the relay in its answers to viewers.
 
 - Registration is independent from the player session. Its state changes are advisory and never become a player error. Failure disables only relay spectators.
 - Setup runs on the sidecar thread, which also owns direct viewers, the publication pipe and draining, so connecting and receiving are polled. Configuration never waits for the relay and cannot delay player launch. The first service turn starts a nonblocking connect.

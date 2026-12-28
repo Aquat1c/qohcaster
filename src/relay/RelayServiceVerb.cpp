@@ -114,6 +114,7 @@ void printRelayUsage() {
         "  --max-viewers-per-ip N          1..1024 (4)\n"
         "  --max-grant-lifetime SECONDS    1..86400 (300)\n"
         "  --spectator-registration-timeout-ms N  100..120000 (15000)\n"
+        "  --trust-lan-hosts               a host on this network may claim any address (off)\n"
         "\n"
         "Topology lane (separately reserved, wire v%u):\n"
         "  --topology | --no-topology      enable the lane (enabled)\n"
@@ -180,6 +181,7 @@ bool parseRelayOptions(const int argc,
     bool sawViewersPerIp = false;
     bool sawGrantLifetime = false;
     bool sawSpectatorRegistrationTimeout = false;
+    bool sawTrustLanHosts = false;
     bool sawTopology = false;
     bool sawTopologyRooms = false;
     bool sawTopologyNodes = false;
@@ -305,6 +307,15 @@ bool parseRelayOptions(const int argc,
             }
             parsed.topologyLaneEnabled = argument == "--topology";
             sawTopology = true;
+            continue;
+        }
+        if (argument == "--trust-lan-hosts") {
+            if (sawTrustLanHosts) {
+                error = "duplicate --trust-lan-hosts";
+                return false;
+            }
+            parsed.trustLanHosts = true;
+            sawTrustLanHosts = true;
             continue;
         }
         if (argument == "--quiet") {

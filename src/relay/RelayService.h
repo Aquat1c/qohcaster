@@ -96,6 +96,7 @@ struct RelayServiceConfig {
     uint32_t maximumViewers = 512;
     uint32_t maximumViewersPerIp = 4;
     uint64_t maximumGrantLifetimeSeconds = 300;
+    bool trustLanHosts = false;
 
     bool topologyLaneEnabled = true;
     uint32_t maximumTopologyRooms = 64;
@@ -192,6 +193,11 @@ struct RelayServiceMetrics {
 
     uint64_t observedRequests = 0;
     uint64_t observedRejects = 0;
+    uint64_t pathChallenges = 0;
+    uint64_t pathAnswers = 0;
+    uint64_t pathRejects = 0;
+    uint64_t doorVisits = 0;
+    uint64_t doorRejects = 0;
 
     uint64_t p95TurnMicros = 0;
     uint64_t maxTurnMicros = 0;

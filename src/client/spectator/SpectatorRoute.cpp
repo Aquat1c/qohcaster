@@ -1695,6 +1695,26 @@ qnet::Endpoint toQnet(const RouteEndpoint& endpoint) {
     return out;
 }
 
+bool knockForControl(const SpectateTarget& target, const qnet::Endpoint& host,
+                     qnet::TcpConn& conn, std::string& error) {
+    constexpr int kDoorBudgetMs = 5000;
+    qnet::Endpoint relay;
+    if (target.relayPort == 0
+        || !qnet::Endpoint::parse(target.relayHostText, target.relayPort,
+                                  relay)) {
+        error = "the configured relay address is not usable";
+        return false;
+    }
+    const qnet::relay::DoorKnock answer = qnet::relay::knockAtHostDoor(
+        relay, host, kDoorBudgetMs, nullptr, conn, error);
+    QLOG("[spectator-route] stage=control-door result=%d relay=%s "
+         "reason='%s'",
+         static_cast<int>(answer), relay.str().c_str(), error.c_str());
+    if (answer == qnet::relay::DoorKnock::Paired) return true;
+    if (error.empty()) error = "the relay does not know that host";
+    return false;
+}
+
 class SystemRouteIo final : public RouteIo {
 public:
     SystemRouteIo() { qnet::netInit(); }
@@ -1920,16 +1940,27 @@ void SystemRouteIo::controlExchange(const SpectateTarget& target,
         punchRelayEndpointForTarget(target, punchRoute);
     const qnet::Endpoint punchRelay = toQnet(punchRoute);
 
-    qnet::UdpControlLink control;
+    qnet::UdpControlLink dialled;
+    qnet::TcpConn doorConn;
+    qnet::TcpControlLink throughDoor(doorConn);
+    qnet::ControlLink& control = target.controlViaRelay
+        ? static_cast<qnet::ControlLink&>(throughDoor) : dialled;
     std::string dialError;
     qnet::ControlDialStatus lastDialStatus{};
     const auto dialTick = [&](const qnet::ControlDialStatus& status) {
         lastDialStatus = status;
         return true;
     };
-    if (!qnet::dialControlLink(controlSocket, advertised,
-                               punchReady ? &punchRelay : nullptr, 8000,
-                               control, dialTick, dialError)) {
+    if (target.controlViaRelay) {
+        if (!knockForControl(target, advertised, doorConn, dialError)) {
+            out.outcome = ControlOutcome::Unreachable;
+            out.error = "could not reach " + target.hostText + ":"
+                      + std::to_string(target.hostPort) + " - " + dialError;
+            return;
+        }
+    } else if (!qnet::dialControlLink(controlSocket, advertised,
+                                      punchReady ? &punchRelay : nullptr,
+                                      8000, dialled, dialTick, dialError)) {
         qnet::Endpoint lastMapping{};
         lastMapping.sa.sin_addr.s_addr =
             lastDialStatus.lastMappingIpv4NetworkOrder;
@@ -1954,8 +1985,8 @@ void SystemRouteIo::controlExchange(const SpectateTarget& target,
              lastMappingText.c_str(),
              static_cast<unsigned>(
                  lastDialStatus.lastMappingInternalPort),
-             control.stats().hellosSent, control.stats().helloAcksReceived,
-             control.stats().foreignDatagrams, control.stats().rejected,
+             dialled.stats().hellosSent, dialled.stats().helloAcksReceived,
+             dialled.stats().foreignDatagrams, dialled.stats().rejected,
              dialError.c_str());
         if (acceptCopiedAddressFallback("control-dial")) return;
         out.outcome = ControlOutcome::Unreachable;
@@ -1964,12 +1995,14 @@ void SystemRouteIo::controlExchange(const SpectateTarget& target,
                   + (dialError.empty() ? "" : " - " + dialError);
         return;
     }
-    QLOG("[spectator-route] stage=control-dial result=ok peer=%s "
-         "peerMapping=%d hellos=%u acks=%u foreign=%u rejected=%u",
-         control.peer().str().c_str(),
-         lastDialStatus.peerMappingKnown ? 1 : 0,
-         control.stats().hellosSent, control.stats().helloAcksReceived,
-         control.stats().foreignDatagrams, control.stats().rejected);
+    if (!target.controlViaRelay) {
+        QLOG("[spectator-route] stage=control-dial result=ok peer=%s "
+             "peerMapping=%d hellos=%u acks=%u foreign=%u rejected=%u",
+             dialled.peer().str().c_str(),
+             lastDialStatus.peerMappingKnown ? 1 : 0,
+             dialled.stats().hellosSent, dialled.stats().helloAcksReceived,
+             dialled.stats().foreignDatagrams, dialled.stats().rejected);
+    }
 
     qnet::ControlLink::Received rx;
     const auto receive = [&](uint8_t expected) -> bool {
@@ -2182,11 +2215,18 @@ bool SystemRouteIo::controlRelease(const SpectateTarget& target,
         punchRelayEndpointForTarget(target, punchRoute);
     const qnet::Endpoint punchRelay = toQnet(punchRoute);
 
-    qnet::UdpControlLink control;
+    qnet::UdpControlLink dialled;
+    qnet::TcpConn doorConn;
+    qnet::TcpControlLink throughDoor(doorConn);
+    qnet::ControlLink& control = target.controlViaRelay
+        ? static_cast<qnet::ControlLink&>(throughDoor) : dialled;
     std::string dialError;
-    if (!qnet::dialControlLink(controlSocket, advertised,
-                               punchReady ? &punchRelay : nullptr, 8000,
-                               control, nullptr, dialError)) {
+    const bool reached = target.controlViaRelay
+        ? knockForControl(target, advertised, doorConn, dialError)
+        : qnet::dialControlLink(controlSocket, advertised,
+                                punchReady ? &punchRelay : nullptr, 8000,
+                                dialled, nullptr, dialError);
+    if (!reached) {
         error = "could not reach the host to release spectator admission";
         if (!dialError.empty()) error += " - " + dialError;
         return false;

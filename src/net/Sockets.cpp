@@ -4,6 +4,7 @@
 #include "RouteCandidates.h"
 #include "../Log.h"
 #include <iphlpapi.h>
+#include <mstcpip.h>
 #include <mswsock.h>
 #include <process.h>
 #include <cstdio>
@@ -594,6 +595,21 @@ bool TcpConn::connectTo(const std::string& ip, uint16_t port, int timeoutMs) {
 void TcpConn::close() {
     if (_s != INVALID_SOCKET) { closesocket(_s); _s = INVALID_SOCKET; }
     _rxBuf.clear();
+}
+
+// a cable or wi-fi loss sends no fin: without this a dead relay login looks alive for hours
+void keepTcpAlive(SOCKET socket, uint32_t idleMs, uint32_t intervalMs) {
+    BOOL keepAlive = TRUE;
+    (void)setsockopt(socket, SOL_SOCKET, SO_KEEPALIVE,
+                     reinterpret_cast<const char*>(&keepAlive),
+                     sizeof(keepAlive));
+    tcp_keepalive timing{};
+    timing.onoff = 1;
+    timing.keepalivetime = idleMs;
+    timing.keepaliveinterval = intervalMs;
+    DWORD bytes = 0;
+    (void)WSAIoctl(socket, SIO_KEEPALIVE_VALS, &timing, sizeof(timing),
+                   nullptr, 0, &bytes, nullptr, nullptr);
 }
 
 void TcpConn::closeGraceful(int capMs) {

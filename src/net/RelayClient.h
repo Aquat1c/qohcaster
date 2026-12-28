@@ -6,7 +6,10 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <memory>
 #include <string>
+#include <vector>
 
 namespace qnet::relay {
 
@@ -96,6 +99,13 @@ public:
                int connectTimeoutMs,
                std::string* error = nullptr);
 
+    bool beginDoor(TcpConn& conn,
+                   const Endpoint& relayEndpoint,
+                   const Endpoint& host,
+                   RelayRole role,
+                   int connectTimeoutMs,
+                   std::string* error = nullptr);
+
     PairPoll poll(TcpConn& conn, int timeoutMs = 0,
                   std::string* error = nullptr);
 
@@ -111,6 +121,10 @@ public:
 private:
     PairPoll fail(PairPoll outcome, const std::string& message,
                   std::string* error);
+    void restart(std::string* error);
+    bool sendHello(TcpConn& conn, const Endpoint& relayEndpoint,
+                   const Hello& hello, const std::vector<uint8_t>& encoded,
+                   int connectTimeoutMs, std::string* error);
 
     bool _begun = false;
     bool _ready = false;
@@ -120,6 +134,45 @@ private:
     PairResult _result{};
     std::string _error;
 };
+
+class HostDoor {
+public:
+    void configure(const Endpoint& relay, const Endpoint& host);
+    bool configured() const { return _configured; }
+    void setOpen(bool open);
+    void service(uint64_t nowMs);
+    bool waiting() const { return _waiting; }
+    bool takeVisitor(TcpConn& out);
+
+private:
+    struct Attempt;
+
+    void retryLater(uint64_t nowMs, bool refused, const std::string& why);
+
+    Endpoint _relay{};
+    Endpoint _host{};
+    bool _configured = false;
+    bool _open = false;
+    bool _waiting = false;
+    std::shared_ptr<Attempt> _attempt;
+    TcpConn _visitor;
+    uint64_t _nextAttemptMs = 0;
+    uint64_t _answerDeadlineMs = 0;
+    uint64_t _backoffMs = 0;
+};
+
+enum class DoorKnock {
+    Paired,
+    NotHome,
+    Refused,
+    Unreachable,
+    Cancelled,
+};
+
+DoorKnock knockAtHostDoor(const Endpoint& relay, const Endpoint& host,
+                          int budgetMs,
+                          const std::function<bool()>& keepGoing,
+                          TcpConn& out, std::string& error);
 
 enum class UdpInbound {
     NotHandled,
@@ -139,6 +192,7 @@ struct RelayUdpStats {
     uint32_t observedRequestsSent = 0;
     uint32_t observedAccepted = 0;
     uint32_t observedRejected = 0;
+    uint32_t pathChallenges = 0;
 };
 
 using RelaySendFn = bool (*)(void* context, const Endpoint& destination,
@@ -186,6 +240,7 @@ private:
     PairResult _pair{};
     Endpoint _directPeer{};
     ObservedRegistration _observed{};
+    PathResponder _path{};
     bool _configured = false;
     bool _ready = false;
     bool _directObserved = false;

@@ -946,6 +946,7 @@ struct HostControlEndpoint {
     uint64_t nextPunchLookupMs = 0;
     uint64_t punchHoldUntilMs = 0;
     std::shared_ptr<HostPortMaps> portMaps;
+    qnet::relay::HostDoor door;
     uint64_t serviceCalls = 0;
     uint64_t nextServiceEvidenceMs = 0;
 
@@ -1034,6 +1035,7 @@ struct HostControlEndpoint {
     }
 
     void backToLobby() {
+        door.setOpen(false);
         if (punchReady) punch.setAlias(qnet::autopunch::randomAlias());
     }
 
@@ -1134,6 +1136,17 @@ struct HostControlEndpoint {
     qnet::UdpControlLink* acceptOne() {
         if (qnet::UdpControlLink* link = listener.acceptOne()) return link;
         return sidecarControlListener.acceptOne();
+    }
+
+    bool acceptAtDoor(const SpectateInfo& live, TcpConn& visitor) {
+        if (!door.configured()) return false;
+        door.setOpen(live.state == SPECTATE_LIVE
+                     && live.admissionPolicy
+                            != static_cast<uint8_t>(
+                                qclient::spectator::AdmissionPolicy::Disabled)
+                     && qclient::spectator::sidecarStatus().relaySourceReady);
+        door.service(nowUs() / 1000ull);
+        return door.takeVisitor(visitor);
     }
 
     void release(qnet::UdpControlLink* link) {
@@ -5286,21 +5299,46 @@ bool validateTopologyProofV2(
     return verifyTopologyProofV2Tag(proof, grant);
 }
 
+void withdrawRelayRoute(SpectateInfo& answer) {
+    answer.relayRoomLow = 0;
+    answer.relayRoomHigh = 0;
+    answer.relayViewerAccessLow = 0;
+    answer.relayViewerAccessHigh = 0;
+    qnet::RouteCandidates& routes = answer.sourceRoutes;
+    uint8_t kept = 0;
+    for (uint8_t i = 0; i < routes.count; ++i) {
+        if (routes.entries[i].kind
+            != static_cast<uint8_t>(qnet::CandidateKind::Relay)) {
+            routes.entries[kept++] = routes.entries[i];
+        }
+    }
+    for (uint8_t i = kept; i < routes.count; ++i) routes.entries[i] = {};
+    routes.count = kept;
+}
+
 uint64_t serveVisitor(HostControlEndpoint& control, const SpectateInfo& live,
                       const bool hostCanBeAsked) {
     constexpr int kSpectateInfoCloseGraceMs = 1500;
     uint64_t viewerToAskAbout = 0;
     control.service(0);
     qnet::UdpControlLink* visitor = control.acceptOne();
-    if (visitor == nullptr) return 0;
+    TcpConn doorConn;
+    if (visitor == nullptr && !control.acceptAtDoor(live, doorConn)) return 0;
     struct Release {
         HostControlEndpoint& control;
         qnet::UdpControlLink* link;
-        ~Release() { control.release(link); }
+        ~Release() { if (link != nullptr) control.release(link); }
     } release{ control, visitor };
-    qnet::UdpControlLink& visitorLink = *visitor;
+    TcpControlLink doorLink(doorConn);
+    qnet::ControlLink& visitorLink = visitor != nullptr
+        ? static_cast<qnet::ControlLink&>(*visitor) : doorLink;
+    // a door visitor's own address is unknown here: zero means no per-address limit and no punching
+    const Endpoint visitorPeer =
+        visitor != nullptr ? visitor->peer() : Endpoint{};
+    const std::string visitorName =
+        visitor != nullptr ? visitorPeer.str() : std::string("relay-door");
     QLOG("[host-control-visitor] stage=accepted peer=%s",
-         visitorLink.peer().str().c_str());
+         visitorName.c_str());
     PumpCtx ctx;
     ctx.lastHeardUs = nowUs();
     TcpConn::Received rx;
@@ -5309,7 +5347,7 @@ uint64_t serveVisitor(HostControlEndpoint& control, const SpectateInfo& live,
     if (!visitorLink.sendMsg(MSG_VERSION_CONFIG, &myVer, sizeof(myVer))) {
         QLOG("[host-control-visitor] stage=version-send result=failed "
              "peer=%s socketError=%d",
-             visitorLink.peer().str().c_str(), visitorLink.lastError());
+             visitorName.c_str(), visitorLink.lastError());
         return 0;
     }
     const Pump versionPump =
@@ -5317,7 +5355,7 @@ uint64_t serveVisitor(HostControlEndpoint& control, const SpectateInfo& live,
     if (versionPump != Pump::Got) {
         QLOG("[host-control-visitor] stage=version-receive result=failed "
              "peer=%s pump=%d socketError=%d remote='%s'",
-             visitorLink.peer().str().c_str(),
+             visitorName.c_str(),
              static_cast<int>(versionPump), visitorLink.lastError(),
              remoteErr.c_str());
         return 0;
@@ -5334,7 +5372,7 @@ uint64_t serveVisitor(HostControlEndpoint& control, const SpectateInfo& live,
         QLOG("[host-control-visitor] stage=version result=%s peer=%s "
              "remote=%u local=%u bodyBytes=%zu",
              versionDecoded ? "mismatch" : "malformed",
-             visitorLink.peer().str().c_str(), theirVer.protocolVersion,
+             visitorName.c_str(), theirVer.protocolVersion,
              kProtocolVersion, rx.body.size());
         return 0;
     }
@@ -5343,7 +5381,7 @@ uint64_t serveVisitor(HostControlEndpoint& control, const SpectateInfo& live,
     if (intentPump != Pump::Got) {
         QLOG("[host-control-visitor] stage=intent-receive result=failed "
              "peer=%s pump=%d socketError=%d remote='%s'",
-             visitorLink.peer().str().c_str(),
+             visitorName.c_str(),
              static_cast<int>(intentPump), visitorLink.lastError(),
              remoteErr.c_str());
         return 0;
@@ -5352,12 +5390,12 @@ uint64_t serveVisitor(HostControlEndpoint& control, const SpectateInfo& live,
     if (!bodyAs(rx, intent) || !validClientIntentRecord(intent)) {
         QLOG("[host-control-visitor] stage=intent result=malformed peer=%s "
              "bodyBytes=%zu",
-             visitorLink.peer().str().c_str(), rx.body.size());
+             visitorName.c_str(), rx.body.size());
         return 0;
     }
     QLOG("[host-control-visitor] stage=intent result=ok peer=%s intent=%u "
          "requestedSession=%u viewer=%s route=%u",
-         visitorLink.peer().str().c_str(),
+         visitorName.c_str(),
          static_cast<unsigned>(intent.intent), intent.sessionId,
          qclient::spectator::redactedTag(intent.viewerId).c_str(),
          static_cast<unsigned>(intent.spectatorRoute));
@@ -5370,6 +5408,7 @@ uint64_t serveVisitor(HostControlEndpoint& control, const SpectateInfo& live,
         (std::min<size_t>)(sidecar.viewerCapacity, 0xFFFFu));
     answer.admissionState = SPECTATE_ADMISSION_NONE;
     refreshLivePresenceFromSidecar(answer.presence, sidecar);
+    if (sidecar.relaySourceGone) withdrawRelayRoute(answer);
 
     if (intent.intent == INTENT_STATUS) {
         SpectateInfo publicAnswer{};
@@ -5381,7 +5420,7 @@ uint64_t serveVisitor(HostControlEndpoint& control, const SpectateInfo& live,
         QLOG("[host-control-visitor] stage=response intent=status result=%s "
              "peer=%s presenceState=%u socketError=%d",
              responseSent ? "sent" : "failed",
-             visitorLink.peer().str().c_str(),
+             visitorName.c_str(),
              static_cast<unsigned>(publicAnswer.presence.state),
              visitorLink.lastError());
         return 0;
@@ -5641,8 +5680,7 @@ uint64_t serveVisitor(HostControlEndpoint& control, const SpectateInfo& live,
             request.resumeDigest = intent.resumeDigest;
             request.route = intent.spectatorRoute;
             request.lifetimeSeconds = 300;
-            request.peerIpv4BE =
-                visitorLink.peer().sa.sin_addr.s_addr;
+            request.peerIpv4BE = visitorPeer.sa.sin_addr.s_addr;
             qnetplay::spectator::SpectatorGrant grant{};
             qclient::spectator::AdmissionDenyReason deny =
                 qclient::spectator::AdmissionDenyReason::None;
@@ -5662,10 +5700,12 @@ uint64_t serveVisitor(HostControlEndpoint& control, const SpectateInfo& live,
                     qclient::spectator::sidecarApprovalState(grant.viewerId)
                     == qclient::spectator::ViewerApproval::Approved;
                 if (approved) {
-                    qclient::spectator::sidecarNoteAdmittedViewer(
-                        visitorLink.peer().sa.sin_addr.s_addr,
-                        ntohs(visitorLink.peer().sa.sin_port),
-                        intent.spectatorDataPort);
+                    if (visitor != nullptr) {
+                        qclient::spectator::sidecarNoteAdmittedViewer(
+                            visitorPeer.sa.sin_addr.s_addr,
+                            ntohs(visitorPeer.sa.sin_port),
+                            intent.spectatorDataPort);
+                    }
                     answer.admissionState = SPECTATE_ADMISSION_GRANTED;
                     answer.grant = grantToWire(grant);
                 } else if (hostCanBeAsked) {
@@ -5694,7 +5734,7 @@ uint64_t serveVisitor(HostControlEndpoint& control, const SpectateInfo& live,
          "requestedSession=%u state=%u admission=%u socketError=%d",
          intent.intent == INTENT_SPECTATE ? "spectate" : "join",
          responseSent ? "sent" : "failed",
-         visitorLink.peer().str().c_str(), intent.sessionId,
+         visitorName.c_str(), intent.sessionId,
          static_cast<unsigned>(answer.state),
          static_cast<unsigned>(answer.admissionState),
          visitorLink.lastError());
@@ -7294,10 +7334,42 @@ void publishSpectatorStartupContract(const SidecarLaunch& sidecar,
          available ? "" : " (no spectator address published)");
 }
 
+struct SpectatorRelayRoom {
+    Endpoint server{};
+    qnet::relay::RoomId room{};
+    qnet::relay::RegistrationToken sourceToken{};
+    bool ownRoom = false;
+
+    bool valid() const { return qnet::relay::isValidId(room); }
+};
+
+SpectatorRelayRoom spectatorRelayRoomFor(const Settings& s,
+                                         const RelayRuntime* playerRelay) {
+    SpectatorRelayRoom out{};
+    if (playerRelay != nullptr) {
+        out.server = playerRelay->pair.relayEndpoint;
+        out.room = playerRelay->pair.room;
+        out.sourceToken = playerRelay->pair.spectatorRegistrationToken;
+        return out;
+    }
+    std::string error;
+    if (!configuredRelayServer(s, out.server, error)) return {};
+    bool weakRoom = false;
+    bool weakToken = false;
+    if (!qnet::relay::generateRoomId(out.room, &error, &weakRoom)
+        || !qnet::relay::generateRoomId(out.sourceToken, &error, &weakToken)
+        || weakRoom || weakToken) {
+        QLOG("[spectator-relay] no own room: secure random source unavailable");
+        return {};
+    }
+    out.ownRoom = true;
+    return out;
+}
+
 qclient::spectator::SidecarConfig sidecarConfigFor(
     const Settings& s, const SpectatorServing& serving,
     const NetplayConfig& negotiated,
-    const RelayRuntime* playerRelay,
+    const SpectatorRelayRoom& relayRoom,
     const qnet::CandidateEndpoint* rootQspCandidate) {
     qclient::spectator::SidecarConfig config;
     config.identity.sessionId = negotiated.sessionId;
@@ -7336,18 +7408,15 @@ qclient::spectator::SidecarConfig sidecarConfigFor(
         topology.sourceGeneration = 1u;
     }
 
-    if (playerRelay != nullptr
-        && playerRelay->pair.role == qnet::relay::RelayRole::Host
-        && qnet::relay::isValidId(
-               playerRelay->pair.spectatorRegistrationToken)) {
+    if (serving.available && relayRoom.valid()
+        && qnet::relay::isValidId(relayRoom.sourceToken)) {
         config.sourceRelay.enabled = true;
+        config.sourceRelay.ownRoom = relayRoom.ownRoom;
         config.sourceRelay.relay.ipv4BE =
-            playerRelay->pair.relayEndpoint.sa.sin_addr.s_addr;
-        config.sourceRelay.relay.port =
-            ntohs(playerRelay->pair.relayEndpoint.sa.sin_port);
-        config.sourceRelay.room = playerRelay->pair.room;
-        config.sourceRelay.sourceToken =
-            playerRelay->pair.spectatorRegistrationToken;
+            relayRoom.server.sa.sin_addr.s_addr;
+        config.sourceRelay.relay.port = ntohs(relayRoom.server.sa.sin_port);
+        config.sourceRelay.room = relayRoom.room;
+        config.sourceRelay.sourceToken = relayRoom.sourceToken;
         config.sourceRelay.identity = config.identity;
     }
 
@@ -8335,6 +8404,9 @@ HostAttempt hostNegotiate(Settings& s, qui::Console* con, ControlLink& ctrl,
     std::string spectatorRouteError;
     qnet::SpectateAddress shareAddress{};
     bool shareAddressValid = false;
+    const SpectatorRelayRoom spectatorRelay = effective.available
+        ? spectatorRelayRoomFor(s, relay) : SpectatorRelayRoom{};
+    Endpoint advertisedControl{};
     if (effective.available) {
         std::string spectateIp = qclient::public_ip::value();
         uint16_t spectateControlPort = sharedControlPort(
@@ -8347,7 +8419,6 @@ HostAttempt hostNegotiate(Settings& s, qui::Console* con, ControlLink& ctrl,
             spectateIp = advertisedIp;
             spectateControlPort = advertisedPort;
         }
-        Endpoint advertisedControl{};
         if (!spectateIp.empty()
             && Endpoint::parse(
                 spectateIp, spectateControlPort, advertisedControl)) {
@@ -8397,26 +8468,25 @@ HostAttempt hostNegotiate(Settings& s, qui::Console* con, ControlLink& ctrl,
                          static_cast<unsigned>(effective.port));
                 }
             }
-            if (relay != nullptr) {
+            if (spectatorRelay.valid()) {
                 qnet::CandidateEndpoint relayEndpoint{};
                 relayEndpoint.kind = qnet::CandidateKind::Relay;
                 relayEndpoint.ipv4BE =
-                    relay->pair.relayEndpoint.sa.sin_addr.s_addr;
-                relayEndpoint.portBE =
-                    relay->pair.relayEndpoint.sa.sin_port;
+                    spectatorRelay.server.sa.sin_addr.s_addr;
+                relayEndpoint.portBE = spectatorRelay.server.sa.sin_port;
                 if (shareAddress.endpointCount
                         >= qnet::kMaxSpectateEndpoints
                     || relayEndpoint.ipv4BE == 0
                     || relayEndpoint.portBE == 0) {
                     addressError =
-                        "the player relay returned no usable spectator endpoint";
+                        "the relay returned no usable spectator endpoint";
                 } else {
                     shareAddress.endpoints[
                         shareAddress.endpointCount++] = relayEndpoint;
                     shareAddress.hasRelayRoom = true;
-                    shareAddress.relayRoomLow = relay->pair.room.low;
-                    shareAddress.relayRoomHigh = relay->pair.room.high;
-                    if (effective.policy
+                    shareAddress.relayRoomLow = spectatorRelay.room.low;
+                    shareAddress.relayRoomHigh = spectatorRelay.room.high;
+                    if (relay != nullptr && effective.policy
                         == qclient::spectator::AdmissionPolicy::Public) {
                         shareAddress.hasRelayAccessToken = true;
                         shareAddress.relayAccessTokenLow =
@@ -8826,10 +8896,13 @@ HostAttempt hostNegotiate(Settings& s, qui::Console* con, ControlLink& ctrl,
         LIVE_PRESENCE_CHARACTER_SELECT);
     liveInfo.presence.viewerCapacity = effective.available
         ? static_cast<uint16_t>(s.spectatorMaxViewers) : 0u;
-    if (effective.available && relay != nullptr) {
-        liveInfo.relayRoomLow = relay->pair.room.low;
-        liveInfo.relayRoomHigh = relay->pair.room.high;
-        if (effective.policy
+    if (liveListener) {
+        liveListener->door.configure(spectatorRelay.server, advertisedControl);
+    }
+    if (spectatorRelay.valid()) {
+        liveInfo.relayRoomLow = spectatorRelay.room.low;
+        liveInfo.relayRoomHigh = spectatorRelay.room.high;
+        if (relay != nullptr && effective.policy
             == qclient::spectator::AdmissionPolicy::Public) {
             liveInfo.relayViewerAccessLow =
                 relay->pair.viewerAccessToken.low;
@@ -8863,7 +8936,7 @@ HostAttempt hostNegotiate(Settings& s, qui::Console* con, ControlLink& ctrl,
         && topologyRootQspCandidate->kind == qnet::CandidateKind::Relay) {
         topologyRootQspCandidate = nullptr;
     }
-    sidecar.config = sidecarConfigFor(s, effective, np, relay,
+    sidecar.config = sidecarConfigFor(s, effective, np, spectatorRelay,
                                       topologyRootQspCandidate);
     sidecar.preboundSourceSocket = &spectatorUdp;
     sidecar.spectateAddress = spectateAddress;
@@ -9465,7 +9538,8 @@ int runSpectator(const Settings& s, uint32_t sessionId,
                   SpectatorRouteForce routeForce =
                       SpectatorRouteForce::Auto,
                   bool topologyOptIn = false,
-                  bool joinLatest = false);
+                  bool joinLatest = false,
+                  bool hostControlViaRelay = false);
 
 int runJoin(Settings& s, qui::Console* con, bool hiddenDesktop = false,
              const RelayOptions* relayOptions = nullptr,
@@ -10474,7 +10548,10 @@ enum class SpectateQuery : uint8_t { Refused, NoAnswer, Cancelled };
 bool queryHostSpectateInfoOnce(const std::string& ip, uint16_t port,
                                SpectateInfo& out, std::string& error,
                                ClientIntentKind requestIntent,
-                               qui::Console* con, SpectateQuery& failure) {
+                               qui::Console* con, SpectateQuery& failure,
+                               const Settings* relaySettings, bool& viaRelay) {
+    constexpr int kDoorBudgetMs = 5000;
+    viaRelay = false;
     failure = SpectateQuery::Refused;
     QLOG("[spectate-discovery] stage=start target=%s:%u timeoutMs=8000",
          ip.c_str(), static_cast<unsigned>(port));
@@ -10498,11 +10575,34 @@ bool queryHostSpectateInfoOnce(const std::string& ip, uint16_t port,
              ip.c_str(), static_cast<unsigned>(port));
         return false;
     }
-    qnet::UdpControlLink probeLink;
+    qnet::UdpControlLink dialled;
+    TcpConn doorConn;
+    TcpControlLink throughDoor(doorConn);
     std::string dialError;
     failure = SpectateQuery::NoAnswer;
-    if (!dialHostControl(probeSocket, advertised, probeLink, con, 8000,
-                         dialError, "spectator-discovery")) {
+    const bool answered = dialHostControl(
+        probeSocket, advertised, dialled, con, 8000, dialError,
+        "spectator-discovery");
+    Endpoint relayServer{};
+    std::string relayError;
+    if (!answered && dialError != "Cancelled" && relaySettings != nullptr
+        && configuredRelayServer(*relaySettings, relayServer, relayError)) {
+        const qnet::relay::DoorKnock knock = qnet::relay::knockAtHostDoor(
+            relayServer, advertised, kDoorBudgetMs,
+            [con] {
+                return con != nullptr ? con->pollKey(0) != VK_ESCAPE
+                                      : !escPressedFocused();
+            },
+            doorConn, relayError);
+        QLOG("[spectate-discovery] stage=control-door result=%d relay=%s "
+             "reason='%s'",
+             static_cast<int>(knock), relayServer.str().c_str(),
+             relayError.c_str());
+        viaRelay = knock == qnet::relay::DoorKnock::Paired;
+        if (knock == qnet::relay::DoorKnock::Cancelled)
+            dialError = "Cancelled";
+    }
+    if (!answered && !viaRelay) {
         if (dialError == "Cancelled") failure = SpectateQuery::Cancelled;
         error = "The host's caster did not answer at " + ip + ":"
               + std::to_string(port)
@@ -10514,8 +10614,10 @@ bool queryHostSpectateInfoOnce(const std::string& ip, uint16_t port,
              ip.c_str(), static_cast<unsigned>(port), dialError.c_str());
         return false;
     }
+    qnet::ControlLink& probeLink = viaRelay
+        ? static_cast<qnet::ControlLink&>(throughDoor) : dialled;
     QLOG("[spectate-discovery] stage=control-dial result=ok peer=%s",
-         probeLink.peer().str().c_str());
+         viaRelay ? "relay-door" : dialled.peer().str().c_str());
     PumpCtx ctx;
     ctx.lastHeardUs = nowUs();
     TcpConn::Received rx;
@@ -10598,13 +10700,17 @@ bool queryHostSpectateInfo(const std::string& ip, uint16_t port,
                            ClientIntentKind requestIntent = INTENT_SPECTATE,
                            qui::Console* con = nullptr,
                            SpectateQuery* failureOut = nullptr,
-                           unsigned attempts = 3) {
+                           unsigned attempts = 3,
+                           const Settings* relaySettings = nullptr,
+                           bool* viaRelayOut = nullptr) {
     constexpr uint64_t kRetryWithinMs = 12000;
     const uint64_t startedMs = nowUs() / 1000ull;
     SpectateQuery failure = SpectateQuery::Refused;
     for (unsigned attempt = 1;; ++attempt) {
+        bool viaRelay = false;
         if (queryHostSpectateInfoOnce(ip, port, out, error, requestIntent, con,
-                                      failure)) {
+                                      failure, relaySettings, viaRelay)) {
+            if (viaRelayOut != nullptr) *viaRelayOut = viaRelay;
             return true;
         }
         if (failureOut != nullptr) *failureOut = failure;
@@ -10792,7 +10898,8 @@ int runSpectator(const Settings& s, uint32_t sessionId,
                   uint16_t hostControlPort,
                   SpectatorRouteForce routeForce,
                   const bool topologyOptIn,
-                  const bool joinLatest) {
+                  const bool joinLatest,
+                  const bool hostControlViaRelay) {
     namespace qs = qclient::spectator;
     if (!sessionId || (spectatorCookieLow == 0 && spectatorCookieHigh == 0))
         return fail(con, "Invalid spectator access",
@@ -10861,7 +10968,11 @@ int runSpectator(const Settings& s, uint32_t sessionId,
         }
     }
 
-    switch (routeForce) {
+    // the host only answered through the relay: a direct race would burn the budget and never win
+    const bool relayOnly = hostControlViaRelay
+        || routeForce == SpectatorRouteForce::Relay;
+    target.controlViaRelay = hostControlViaRelay;
+    switch (relayOnly ? SpectatorRouteForce::Relay : routeForce) {
     case SpectatorRouteForce::Auto:
         break;
     case SpectatorRouteForce::Direct:
@@ -10883,10 +10994,11 @@ int runSpectator(const Settings& s, uint32_t sessionId,
         target.requestedRoute = SPECTATE_ROUTE_RELAY;
         break;
     }
-    QLOG("[spectate-route-force] mode=%s directRaceMs=%u punch=%d relay=%d",
+    QLOG("[spectate-route-force] mode=%s directRaceMs=%u punch=%d relay=%d "
+         "door=%d",
          spectatorRouteForceName(routeForce), target.directRaceMs,
          target.allowPunch ? 1 : 0,
-         target.allowRelayFallback ? 1 : 0);
+         target.allowRelayFallback ? 1 : 0, hostControlViaRelay ? 1 : 0);
 
     uint64_t lastPollUs = 0;
     bool cancelRequested = false;
@@ -10948,10 +11060,9 @@ int runSpectator(const Settings& s, uint32_t sessionId,
                  qclient::spectator::redactedTag(admittedViewerId).c_str(),
                  released ? 1 : 0, releaseError.c_str());
         });
-    const bool forcedRelay =
-        routeForce == SpectatorRouteForce::Relay;
-    if (!qoh99SpectatorPreflightMayLaunch(
-            forcedRelay, route.ok, route.inconclusive, route.routeLabel)) {
+    if (route.failure != qs::PreflightFailure::Cancelled
+        && !qoh99SpectatorPreflightMayLaunch(
+            relayOnly, route.ok, route.inconclusive, route.routeLabel)) {
         std::string detail;
         if (!route.failureReason.empty()) {
             detail = route.failureReason;
@@ -10966,6 +11077,8 @@ int runSpectator(const Settings& s, uint32_t sessionId,
              route.inconclusive ? 1 : 0,
              qs::routeLabelName(
                  static_cast<qs::SpectatorRouteLabel>(route.routeLabel)));
+        if (routeForce != SpectatorRouteForce::Relay)
+            return fail(con, "Can't watch through the relay", detail);
         return fail(
             con, "Can't watch through the relay",
             detail + " No spectator process was started because "
@@ -14207,11 +14320,13 @@ int interactive() {
                 bool waitingForMatch = false;
                 while (watching) {
                     SpectateInfo info{};
+                    bool viaRelay = false;
                     std::string why;
                     SpectateQuery failure = SpectateQuery::Refused;
                     if (!queryHostSpectateInfo(ip, port, info, why,
                                                INTENT_SPECTATE, &con, &failure,
-                                               waitingForMatch ? 1u : 3u)) {
+                                               waitingForMatch ? 1u : 3u,
+                                               &s, &viaRelay)) {
                         if (failure == SpectateQuery::Cancelled) break;
                         // between two matches the host is busy for a moment: someone who chose to wait keeps waiting
                         if (!waitingForMatch
@@ -14240,7 +14355,10 @@ int interactive() {
                         runSpectator(viewer, info.sessionId, info.keyLow,
                                      info.keyHigh, &con,
                                      /*hiddenDesktop*/ false,
-                                     /*hostControlPort*/ port);
+                                     /*hostControlPort*/ port,
+                                     SpectatorRouteForce::Auto,
+                                     /*topologyOptIn*/ false,
+                                     /*joinLatest*/ false, viaRelay);
                         break;
                     }
                     if (!waitingForMatch) {
@@ -17928,8 +18046,14 @@ int main(int argc, char** argv) {
         SpectateInfo info{};
         std::string discoveryError;
         const uint16_t controlPort = a.s.joinPort;
+        const bool relayAllowed =
+            a.spectatorRouteForce == SpectatorRouteForce::Auto
+            || a.spectatorRouteForce == SpectatorRouteForce::Relay;
+        bool viaRelay = false;
         if (!queryHostSpectateInfo(
-                a.s.joinIp, controlPort, info, discoveryError)) {
+                a.s.joinIp, controlPort, info, discoveryError,
+                INTENT_SPECTATE, nullptr, nullptr, 3,
+                relayAllowed ? &a.s : nullptr, &viaRelay)) {
             return fail(nullptr, "Can't reach that spectator host",
                         discoveryError);
         }
@@ -17948,14 +18072,14 @@ int main(int argc, char** argv) {
         return runSpectator(
             a.s, info.sessionId, info.keyLow, info.keyHigh, nullptr,
             a.hiddenDesktop, controlPort, a.spectatorRouteForce,
-            a.spectatorTopologyOptIn, a.spectatorJoinLatest);
+            a.spectatorTopologyOptIn, a.spectatorJoinLatest, viaRelay);
     }
     if (a.verb == "status") {
         SpectateInfo info{};
         std::string discoveryError;
         if (!queryHostSpectateInfo(
                 a.s.joinIp, a.s.joinPort, info, discoveryError,
-                INTENT_STATUS)) {
+                INTENT_STATUS, nullptr, nullptr, 3, &a.s)) {
             std::fprintf(stderr, "Could not query %s:%u: %s\n",
                          a.s.joinIp.c_str(),
                          static_cast<unsigned>(a.s.joinPort),

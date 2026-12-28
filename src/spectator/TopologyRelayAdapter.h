@@ -31,6 +31,7 @@ enum class TopologyRelayIngress : uint8_t {
     Ready = 3,
     Detached = 4,
     Rejected = 5,
+    Challenged = 6,
 };
 
 class TopologyRelayNodeAdapter {
@@ -66,7 +67,10 @@ public:
                       std::vector<uint8_t>& out) const;
 
 private:
+    bool timedRegistrationDue(uint64_t nowMs) const;
+
     TopologyRelayBinding _binding{};
+    qnet::relay::PathResponder _path{};
     bool _ready = false;
     bool _detached = false;
     uint32_t _registrationAttempts = 0;
@@ -113,7 +117,10 @@ public:
                       std::vector<uint8_t>& out) const;
 
 private:
+    bool timedRegistrationDue(uint64_t nowMs) const;
+
     TopologyRelayAuthorityBinding _binding{};
+    qnet::relay::PathResponder _path{};
     uint32_t _registrationAttempts = 0;
     uint64_t _lastRegistrationMs = 0;
 };

@@ -246,7 +246,8 @@ A spectate target carries:
 - the simulation contract and the full session compatibility identity. The viewer supplies them in its Hello and refuses source or control metadata that differs before applying any snapshot or record;
 - the viewer identity. Zero asks preflight to mint one, from the secure random source. The caller normally mints it so one identity spans preflight and playback. Every Hello of one attempt carries that one identity, even when several candidates are probed, or the source could hold ghost slots;
 - the resume point (cursor and digest) for a retry after route loss;
-- the caster-integrated relay for the per-viewer spectator lane, and the exact player-relay room carried by the URI. The room is never derived from an endpoint;
+- the caster-integrated relay for the per-viewer spectator lane, and the exact relay room carried by the URI or the control answer. The room is never derived from an endpoint;
+- whether the control exchange goes through the host's door at the relay instead of the host's own address;
 - an optional copied-code relay admission capability. The relay uses it only to mint a fresh per-viewer identity, token and lease. It never goes into IPC and is never logged;
 - an optional diagnostic forced-route request. Zero is the automatic policy;
 - the viewer's own server-observed public address, used only to label a public candidate as a possible NAT hairpin;
@@ -279,6 +280,7 @@ The punch-relay lookup list is kept independently of the QSP race's deduplicatio
    - A confirmed SPECTATE_LIVE answer must carry a complete matching identity. A host that is live with different credentials means the pasted code is for an older session (StaleSession), and preflight fails before a socket is opened.
    - When the control endpoint is unreachable but the URI carries candidates and a secret, preflight continues with the copied-capability fallback. That path has no asserted control-plane peer identity and carries no per-viewer grant. Its QSP GameStart is capability-correlated and compatibility-attested and is checked before route success. A mismatching GameStart on that path stays terminal; relay fallback never hides a compatibility error observed on a reached direct source.
    - When the host has to approve each viewer, the answer is Pending. Preflight repeats the request every 2 s for up to 180 s, and Esc cancels it. `onHostApprovalPending` lets the caster show that it is waiting. This time is added to the preflight budget, so a slow answer does not shorten the race that follows. The relay admission in step 7 waits the same way.
+   - When the viewer's first question to the host was only answered through the relay (see below), every control exchange and the release go through the host's door, and the requested route is Relay from the start. Direct and punched races are skipped: the same address has just failed to answer.
    - With no control port at all, preflight falls back to the printed direct endpoint only, and the race still has to prove it.
    - In a player-relay room there is no third-party host control listener. The copied URI is the public relay admission contract: the relay validates the bearer token and returns a fresh per-viewer lease.
 4. Direct and punched race, for `directRaceMs` (3000 ms), measured from its own start so that a slow control exchange does not use it up. Each round sends a one-byte punch and a Hello to every candidate that is due. The viewer's outbound datagram opens the return mapping so the source's reply is not dropped by this side's NAT. A direct-race budget of zero is the diagnostic contract for forced punch or forced relay: not even one direct Hello is sent.
@@ -311,6 +313,15 @@ A confirmation through a relay-learned address is labelled Punched whatever its 
 - An explicit pre-game waiting Heartbeat is a valid result: route and credential are proven, and the game may be launched to hold at the rendezvous.
 - A refusal of record zero from a fresh viewer can only mean the source's bounded retention already dropped the start of the set. The message says that, not "the session has ended".
 - A compatibility refusal tells the viewer the cause and remedy (update netplay, or fix the game folder), with the engineering name kept beside it for the log.
+
+### When only the relay reaches the host
+
+The menu's Watch row and the `spectate` and `status` verbs first ask the host what is running. The question goes to the host's address, direct and punched, for 8 s. If nobody answers and a traffic relay is configured, the same question goes to the [host's door](Relay.md#the-hosts-door) at the relay, for up to 5 s. An answer there marks the whole attempt as relay-only.
+
+- `--spectator-route direct` and `punch` never use the door.
+- The door is open only while the host has a live match, so a lobby that cannot be reached directly still looks silent.
+- A relay-only attempt needs a proven relay route before the game starts. Without one it ends in the caster with "Can't watch through the relay".
+- Both sides need the same relay configured. When the players themselves connected directly, the host's source uses [a room of its own](Relay.md#a-room-of-the-hosts-own).
 
 ### Relay fallback
 

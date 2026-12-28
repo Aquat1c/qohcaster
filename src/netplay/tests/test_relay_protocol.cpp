@@ -402,3 +402,106 @@ QNP_TEST(RelayLaneDomainIsExplicitAndNeverInferredFromToken) {
               == DecodeError::None);
     QNP_CHECK(decoded.domain == LaneDomain::Spectator);
 }
+
+QNP_TEST(RelayPathRecordsCarryOnlyRegistrations) {
+    const PathCookie cookie{ 0xC1u, 0xC2u };
+    std::vector<uint8_t> challenge;
+    QNP_REQUIRE(encodePathChallenge(cookie, challenge));
+    QNP_CHECK(!encodePathChallenge({}, challenge));
+    PathCookie decoded{};
+    QNP_CHECK(decodePathChallenge(challenge.data(), challenge.size(), decoded)
+              == DecodeError::None);
+    QNP_CHECK(decoded == cookie);
+    QNP_CHECK(decodePathChallenge(challenge.data(), challenge.size() - 1u,
+                                  decoded) == DecodeError::BadLength);
+    std::vector<uint8_t> padded = challenge;
+    padded.push_back(0u);
+    QNP_CHECK(decodePathChallenge(padded.data(), padded.size(), decoded)
+              == DecodeError::BadLength);
+    std::vector<uint8_t> reserved = challenge;
+    reserved[7] = 1u;
+    QNP_CHECK(decodePathChallenge(reserved.data(), reserved.size(), decoded)
+              == DecodeError::BadReserved);
+
+    Register registration{};
+    registration.room = roomId();
+    registration.role = RelayRole::Client;
+    registration.token = playerToken();
+    std::vector<uint8_t> inner;
+    QNP_REQUIRE(encodeRegister(registration, inner));
+    std::vector<uint8_t> answer;
+    QNP_REQUIRE(encodePathAnswer(cookie, inner, answer));
+    const uint8_t* record = nullptr;
+    size_t length = 0;
+    QNP_REQUIRE(decodePathAnswer(answer.data(), answer.size(), decoded,
+                                 record, length) == DecodeError::None);
+    QNP_CHECK(std::vector<uint8_t>(record, record + length) == inner);
+    QNP_CHECK(decodePathAnswer(challenge.data(), challenge.size(), decoded,
+                               record, length) == DecodeError::BadKind);
+
+    std::vector<uint8_t> nested;
+    QNP_CHECK(!encodePathAnswer(cookie, answer, nested));
+    nested.assign(answer.begin(),
+                  answer.begin() + kPathAnswerPrefixSize);
+    nested.insert(nested.end(), answer.begin(), answer.end());
+    QNP_CHECK(decodePathAnswer(nested.data(), nested.size(), decoded, record,
+                               length) == DecodeError::BadKind);
+}
+
+QNP_TEST(RelayOwnerAdmissionIsForSourcesOnly) {
+    SpectatorHello hello{};
+    hello.room = roomId();
+    hello.party = SpectatorParty::Source;
+    hello.admission = SpectatorAdmission::Owner;
+    hello.sourceToken = spectatorToken();
+    hello.sessionId = 7u;
+    std::vector<uint8_t> bytes;
+    QNP_REQUIRE(encodeSpectatorHello(hello, bytes));
+    SpectatorHello decoded{};
+    QNP_CHECK(decodeSpectatorHello(bytes.data(), bytes.size(), decoded)
+              == DecodeError::None);
+    QNP_CHECK(decoded.admission == SpectatorAdmission::Owner);
+
+    hello.party = SpectatorParty::Viewer;
+    std::vector<uint8_t> refused;
+    QNP_CHECK(!encodeSpectatorHello(hello, refused));
+    bytes[24] = static_cast<uint8_t>(SpectatorParty::Viewer);
+    bytes[26] = static_cast<uint8_t>(SpectatorRouteKind::Relay);
+    QNP_CHECK(decodeSpectatorHello(bytes.data(), bytes.size(), decoded)
+              != DecodeError::None);
+}
+
+QNP_TEST(RelayDoorHelloRoundTripsAndRejectsMalformedRecords) {
+    DoorHello hello{};
+    hello.tag = roomId();
+    hello.role = RelayRole::Host;
+    hello.host = { 0x0100007Fu, 14762u };
+    std::vector<uint8_t> bytes;
+    QNP_REQUIRE(encodeDoorHello(hello, bytes));
+    QNP_REQUIRE(bytes.size() == kDoorHelloSize);
+    DoorHello decoded{};
+    QNP_REQUIRE(decodeDoorHello(bytes.data(), bytes.size(), decoded)
+                == DecodeError::None);
+    QNP_CHECK(decoded.tag == hello.tag);
+    QNP_CHECK(decoded.role == hello.role);
+    QNP_CHECK(decoded.host == hello.host);
+
+    const auto broken = [&bytes](const size_t offset, const uint8_t value) {
+        std::vector<uint8_t> copy = bytes;
+        copy[offset] = value;
+        DoorHello out{};
+        return decodeDoorHello(copy.data(), copy.size(), out);
+    };
+    QNP_CHECK(broken(4u, 5u) == DecodeError::BadVersion);
+    QNP_CHECK(broken(6u, 0x51u) == DecodeError::BadKind);
+    QNP_CHECK(broken(7u, 1u) == DecodeError::BadReserved);
+    QNP_CHECK(broken(24u, 3u) == DecodeError::BadRole);
+    QNP_CHECK(broken(25u, 1u) == DecodeError::BadReserved);
+    QNP_CHECK(decodeDoorHello(bytes.data(), bytes.size() - 1u, decoded)
+              == DecodeError::BadLength);
+    Hello plain{};
+    QNP_CHECK(decodeHello(bytes.data(), bytes.size(), plain)
+              == DecodeError::BadVersion);
+    hello.host.port = 0u;
+    QNP_CHECK(!encodeDoorHello(hello, bytes));
+}

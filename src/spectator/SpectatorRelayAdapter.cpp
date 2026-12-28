@@ -105,6 +105,7 @@ bool RelayViewerAdapter::configure(const RelayViewerBinding& binding) {
 
 void RelayViewerAdapter::reset() {
     _binding = {};
+    _path.reset();
     _ready = false;
     _detached = false;
     _registrationAttempts = 0;
@@ -149,6 +150,8 @@ RelayViewerIngress RelayViewerAdapter::decodeInbound(
     }
     if (!validRelayViewerBinding(_binding) || bytes == nullptr)
         return RelayViewerIngress::Rejected;
+    if (_path.consume(bytes, length))
+        return RelayViewerIngress::Challenged;
 
     if (qnet::relay::hasSpectatorFrameKind(bytes, length)) {
         qnet::relay::SpectatorFrameHeader header{};
@@ -213,6 +216,10 @@ bool RelayViewerAdapter::registrationDue(uint64_t nowMs) const {
     if (!_binding.enabled || _ready || _detached) {
         return false;
     }
+    return _path.answerDue() || timedRegistrationDue(nowMs);
+}
+
+bool RelayViewerAdapter::timedRegistrationDue(uint64_t nowMs) const {
     if (_registrationAttempts == 0) return true;
     if (nowMs < _lastRegistrationMs) return true;
     const uint64_t retryMs =
@@ -239,6 +246,8 @@ bool RelayViewerAdapter::encodeRegistration(uint64_t nowMs,
     registration.viewerId = _binding.viewerId;
     if (!qnet::relay::encodeSpectatorRegister(registration, out))
         return false;
+    _path.wrap(out);
+    _path.noteSent(force || timedRegistrationDue(nowMs));
     if (_registrationAttempts != std::numeric_limits<uint32_t>::max())
         ++_registrationAttempts;
     _lastRegistrationMs = nowMs;
@@ -277,6 +286,8 @@ bool RelaySourceAdapter::configure(const RelaySourceBinding& binding) {
 
 void RelaySourceAdapter::reset() {
     _binding = {};
+    _path.reset();
+    _pathRetries = 0;
     _viewers.clear();
     _nextVirtualPort = 1;
     _lastRegistrationMs = 0;
@@ -343,6 +354,10 @@ RelaySourceIngress RelaySourceAdapter::decodeInbound(
     }
     if (!validRelaySourceBinding(_binding) || bytes == nullptr)
         return RelaySourceIngress::Rejected;
+    if (_path.consume(bytes, length)) {
+        if (_path.answerDue()) _pathRetries = kRelaySourcePathRetries;
+        return RelaySourceIngress::Challenged;
+    }
 
     if (qnet::relay::hasSpectatorFrameKind(bytes, length)) {
         qnet::relay::SpectatorFrameHeader header{};
@@ -442,12 +457,12 @@ bool RelaySourceAdapter::encodeRegistration(uint64_t nowMs,
                                             bool force) {
     out.clear();
     if (!validRelaySourceBinding(_binding)) return false;
-    if (!force && _lastRegistrationMs != 0
-        && nowMs >= _lastRegistrationMs
-        && nowMs - _lastRegistrationMs
-               < kRelaySourceRegistrationRefreshMs) {
-        return false;
-    }
+    const uint64_t refreshMs = _pathRetries != 0
+        ? kRelaySourcePathRetryMs : kRelaySourceRegistrationRefreshMs;
+    const bool timed = force || _lastRegistrationMs == 0
+        || nowMs < _lastRegistrationMs
+        || nowMs - _lastRegistrationMs >= refreshMs;
+    if (!timed && !_path.answerDue()) return false;
     qnet::relay::SpectatorRegister registration{};
     registration.room = _binding.room;
     registration.party = qnet::relay::SpectatorParty::Source;
@@ -456,6 +471,9 @@ bool RelaySourceAdapter::encodeRegistration(uint64_t nowMs,
     registration.viewerId = 0;
     if (!qnet::relay::encodeSpectatorRegister(registration, out))
         return false;
+    _path.wrap(out);
+    _path.noteSent(timed);
+    if (timed && _pathRetries != 0) --_pathRetries;
     _lastRegistrationMs = nowMs;
     return true;
 }
