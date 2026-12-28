@@ -1133,6 +1133,7 @@ void SpectatorSidecar::applyStart(const PublicationEvent& event,
     _provenPostTailHash = descriptor.initialStateHash;
     setPhase(SidecarPhase::Active, nowMs);
     _statusCode = SourceStatusCode::Streaming;
+    startResilientRoot(nowMs);
     // events published before the descriptor wait in the queue: without this drain they are lost and every viewer wedges
     if (!_heldSetEvents.empty()) {
         QLOG("[spectator-sidecar] draining %zu set event(s) held from before "
@@ -1140,7 +1141,6 @@ void SpectatorSidecar::applyStart(const PublicationEvent& event,
              _heldSetEvents.size());
         drainHeldSetEvents(nowMs);
     }
-    startResilientRoot(nowMs);
 }
 
 void SpectatorSidecar::startResilientRoot(const uint64_t nowMs) {
@@ -2275,9 +2275,12 @@ bool SpectatorSidecar::flushPendingRecord(uint64_t postStateProof,
             _resilientRoot->acceptArchiveRecord(accepted);
         if (cached != qnetplay::spectator::resilient::CacheAppendResult::Accepted
             && cached != qnetplay::spectator::resilient::CacheAppendResult::ExactDuplicate) {
-            _diagnostics.note(
-                DiagEvent::RouteLost, nowMs,
-                "resilient spectator control stopped after verified cache rejection");
+            char detail[128];
+            std::snprintf(
+                detail, sizeof(detail),
+                "resilient spectator control stopped after verified cache rejection (result=%u cursor=%u)",
+                static_cast<unsigned>(cached), accepted.record);
+            _diagnostics.note(DiagEvent::RouteLost, nowMs, detail);
             stopResilientRoot(nowMs);
         } else if (_topologyAuthority && _resilientRoot->cache() != nullptr) {
             _topologyAuthority->setVerifiedCursor(
@@ -2336,8 +2339,9 @@ void SpectatorSidecar::drainHeldSetEvents(uint64_t nowMs) {
     while (!_heldSetEvents.empty() && _archive != nullptr) {
         const qnetplay::spectator::SetEvent& front = _heldSetEvents.front();
         if (front.recordCursor > _committedRecords) break;
+        qnetplay::spectator::SetEvent acceptedEvent{};
         const qnetplay::spectator::ArchiveResult result =
-            _archive->appendEvent(_gameId, front, nullptr);
+            _archive->appendEvent(_gameId, front, &acceptedEvent);
         if (result != qnetplay::spectator::ArchiveResult::Ok
             && result != qnetplay::spectator::ArchiveResult::ExactDuplicate) {
             char detail[96];
@@ -2347,6 +2351,32 @@ void SpectatorSidecar::drainHeldSetEvents(uint64_t nowMs) {
                           static_cast<unsigned>(result));
             failService(detail, nowMs);
             return;
+        }
+        if (_resilientRoot) {
+            // keep the verified relay cache digest chain synchronized with archived set events
+            const qnetplay::spectator::resilient::CacheEventAppendResult cached =
+                _resilientRoot->acceptArchiveEvent(acceptedEvent);
+            if (cached != qnetplay::spectator::resilient::CacheEventAppendResult::Accepted
+                && cached != qnetplay::spectator::resilient::CacheEventAppendResult::ExactDuplicate) {
+                char detail[128];
+                std::snprintf(
+                    detail, sizeof(detail),
+                    "resilient spectator control stopped after verified event rejection (result=%u event=%u)",
+                    static_cast<unsigned>(cached), acceptedEvent.eventIndex);
+                _diagnostics.note(DiagEvent::RouteLost, nowMs, detail);
+                stopResilientRoot(nowMs);
+            } else if (_topologyAuthority && _resilientRoot->cache() != nullptr) {
+                _topologyAuthority->setVerifiedCursor(
+                    _resilientRoot->cache()->frontier());
+                if (!_resilientRoot->noteVerifiedProgress(nowMs)) {
+                    _diagnostics.note(
+                        DiagEvent::RouteLost, nowMs,
+                        "authenticated spectator topology stopped after progress refresh failure");
+                    stopResilientRoot(nowMs);
+                } else {
+                    _config.resilientRoot.lastVerifiedProgressMs = nowMs;
+                }
+            }
         }
         _heldSetEvents.pop_front();
     }

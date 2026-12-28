@@ -823,3 +823,42 @@ QNP_TEST(resilient_root_cache_uses_archive_canonical_frontier_for_continuity) {
               == runtime::ControlIngressResult::ContinuityRejected);
     QNP_CHECK(root.issuedLeaseCount() == 0u);
 }
+
+QNP_TEST(resilient_root_accepts_record_after_set_event_digest_advance) {
+    auto authorizer = std::make_shared<FakeAuthorizer>();
+    FakeControlTransport transport{};
+    runtime::ResilientSpectatorRootRuntime root;
+    QNP_REQUIRE(root.start(makeRuntimeConfig(authorizer), transport));
+
+    qnetplay::spectator::ConfirmedRecord first =
+        makeVerifiedRecord(0u, kInitialDigest);
+    QNP_REQUIRE(root.acceptArchiveRecord(first)
+                == model::CacheAppendResult::Accepted);
+
+    qnetplay::spectator::SetEvent event{};
+    event.eventIndex = 0u;
+    event.recordCursor = 1u;
+    event.recordDigest = first.rollingDigest;
+    event.timelineFrame = 1u;
+    event.kind = qnetplay::spectator::SetEventKind::MatchStarted;
+    event.matchId = 1u;
+    event.valueA = 0u;
+    event.valueB = 0u;
+    event.valueC = 1u;
+    event.rollingDigest = qnetplay::spectator::advanceSetEventDigest(
+        event.recordDigest, kGameId, event);
+    QNP_REQUIRE(root.acceptArchiveEvent(event)
+                == model::CacheEventAppendResult::Accepted);
+
+    qnetplay::spectator::ConfirmedRecord withoutEvent =
+        makeVerifiedRecord(1u, first.rollingDigest);
+    QNP_CHECK(root.acceptArchiveRecord(withoutEvent)
+              == model::CacheAppendResult::DigestMismatch);
+
+    qnetplay::spectator::ConfirmedRecord afterEvent =
+        makeVerifiedRecord(1u, event.rollingDigest);
+    QNP_REQUIRE(root.acceptArchiveRecord(afterEvent)
+                == model::CacheAppendResult::Accepted);
+    QNP_CHECK(root.cache()->range().nextCursor == 2u);
+    QNP_CHECK(root.cache()->eventRange().nextEvent == 1u);
+}

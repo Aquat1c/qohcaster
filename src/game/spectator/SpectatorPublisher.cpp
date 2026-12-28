@@ -751,7 +751,10 @@ void stopSidecarPublisher() {
         && !s.connectedPublisher->status().sealed) {
         const uint64_t tail =
             s.tailProofHash.load(std::memory_order_acquire);
-        if (!s.connectedPublisher->status().gameOpen && tail != 0u) {
+        // skip empty qsp4 seal so an unused connected stream does not fail on a non-zero qsp2/3 tail hash
+        if (!s.connectedPublisher->status().gameOpen
+            && s.connectedPublisher->status().nextRecordCursor > 0u
+            && tail != 0u) {
             (void)s.connectedPublisher->publishSetSeal(
                 qnetplay::spectator::ConnectedSetTerminalReasonV4::
                     SourceStopped,
@@ -1127,6 +1130,7 @@ bool publishConnectedSetSealV4(
     uint64_t postTailStateHash) {
     PublisherState& s = st();
     return connectedReplayPublisherReadyV4()
+        && s.connectedPublisher->status().nextRecordCursor > 0u
         && s.connectedPublisher->publishSetSeal(
             reason, postTailStateHash);
 }
