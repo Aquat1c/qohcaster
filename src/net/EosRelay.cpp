@@ -628,7 +628,7 @@ private:
         EOS_InitializeOptions initOpts{};
         initOpts.ApiVersion = EOS_INITIALIZE_API_LATEST;
         initOpts.ProductName = "qohcaster";
-        initOpts.ProductVersion = "1.2.0";
+        initOpts.ProductVersion = "1.2.1";
         const EOS_EResult initRes = EOS_Initialize(&initOpts);
         if (initRes != EOS_EResult::EOS_Success && initRes != EOS_EResult::EOS_AlreadyConfigured) {
             failInit("EOS_Initialize failed: " + std::string(EOS_EResult_ToString(initRes)));

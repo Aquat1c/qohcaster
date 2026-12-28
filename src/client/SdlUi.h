@@ -11,7 +11,7 @@
 namespace qclient {
 namespace ui {
 
-inline constexpr const char* kCasterVersion = "1.2.0";
+inline constexpr const char* kCasterVersion = "1.2.1";
 
 void setDetectedGameEdition(const std::string& edition);
 const std::string& detectedGameEdition();
