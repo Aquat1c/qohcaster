@@ -1,6 +1,7 @@
 #include "input/SdlLifecycle.h"
 
 #include <cstdio>
+#include <cstring>
 
 #include "Log.h"
 
@@ -10,10 +11,32 @@
 #endif
 #include <windows.h>
 #include <SDL3/SDL.h>
-#include <cstring>
 #endif
 
 namespace qinput {
+
+namespace {
+char toLowerAscii(char c) {
+    return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+}
+}
+
+bool sdlMappingMatchesCandidateGuid(const char* mapping,
+                                    uint32_t mappingLength,
+                                    const char* candidateGuid) {
+    if (mapping == nullptr || mappingLength == 0
+        || candidateGuid == nullptr || std::strlen(candidateGuid) != 32) {
+        return true;
+    }
+    uint32_t comma = 0;
+    while (comma < mappingLength && mapping[comma] != ',') ++comma;
+    if (comma != 32) return true;
+    for (uint32_t i = 0; i < 32; ++i) {
+        if (toLowerAscii(mapping[i]) != toLowerAscii(candidateGuid[i]))
+            return false;
+    }
+    return true;
+}
 
 #ifdef QOH99_WITH_SDL3
 
@@ -44,6 +67,18 @@ bool g_savedJoystickEvents = false;
 bool g_savedGamepadEvents = false;
 char g_savedThreadHint[16] = {};
 bool g_hadThreadHint = false;
+
+constexpr const char* kDefaultDisabledHints[3] = {
+    SDL_HINT_JOYSTICK_HIDAPI_PS5,
+    SDL_HINT_JOYSTICK_WGI,
+    SDL_HINT_JOYSTICK_ENHANCED_REPORTS,
+};
+bool g_appliedDefaultHint[3] = {};
+
+const char* hintValueText(const char* name) {
+    const char* value = SDL_GetHint(name);
+    return value != nullptr ? value : "(unset)";
+}
 
 CRITICAL_SECTION g_lifecycleLock;
 INIT_ONCE g_lifecycleLockOnce = INIT_ONCE_STATIC_INIT;
@@ -98,9 +133,44 @@ SdlBootstrapResult bootstrapLocked() {
                       existing);
     }
     SDL_SetHint(SDL_HINT_JOYSTICK_THREAD, "1");
+    // hidapi ps5 stalls 5 s on windows feature reports; wgi spikes dinput polls; enhanced reports break bt dinput
+    for (size_t i = 0; i < 3; ++i) {
+        const bool unset = SDL_GetHint(kDefaultDisabledHints[i]) == nullptr;
+        g_appliedDefaultHint[i] = unset;
+        if (unset) SDL_SetHint(kDefaultDisabledHints[i], "0");
+    }
+    const ULONGLONG initStartedMs = GetTickCount64();
     if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD)) {
+        const ULONGLONG initElapsedMs = GetTickCount64() - initStartedMs;
+        QLOG("[controller.sdl] bootstrap FAILED in %llums "
+             "hints[thread=%s hidapiPs5=%s wgi=%s enhanced=%s]: %s",
+             static_cast<unsigned long long>(initElapsedMs),
+             hintValueText(SDL_HINT_JOYSTICK_THREAD),
+             hintValueText(SDL_HINT_JOYSTICK_HIDAPI_PS5),
+             hintValueText(SDL_HINT_JOYSTICK_WGI),
+             hintValueText(SDL_HINT_JOYSTICK_ENHANCED_REPORTS),
+             SDL_GetError());
+        for (size_t i = 0; i < 3; ++i) {
+            if (g_appliedDefaultHint[i]) {
+                SDL_SetHint(kDefaultDisabledHints[i], nullptr);
+                g_appliedDefaultHint[i] = false;
+            }
+        }
+        SDL_SetHint(SDL_HINT_JOYSTICK_THREAD,
+                    g_hadThreadHint ? g_savedThreadHint : nullptr);
         return SdlBootstrapResult::UnavailableBackend;
     }
+    const ULONGLONG initElapsedMs = GetTickCount64() - initStartedMs;
+    QLOG("[controller.sdl] bootstrap OK in %llums "
+         "hints[thread=%s hidapiPs5=%s(%s) wgi=%s(%s) enhanced=%s(%s)]",
+         static_cast<unsigned long long>(initElapsedMs),
+         hintValueText(SDL_HINT_JOYSTICK_THREAD),
+         hintValueText(SDL_HINT_JOYSTICK_HIDAPI_PS5),
+         g_appliedDefaultHint[0] ? "default" : "env",
+         hintValueText(SDL_HINT_JOYSTICK_WGI),
+         g_appliedDefaultHint[1] ? "default" : "env",
+         hintValueText(SDL_HINT_JOYSTICK_ENHANCED_REPORTS),
+         g_appliedDefaultHint[2] ? "default" : "env");
     g_savedJoystickEvents = SDL_JoystickEventsEnabled();
     g_savedGamepadEvents = SDL_GamepadEventsEnabled();
     SDL_SetJoystickEventsEnabled(false);
@@ -109,6 +179,23 @@ SdlBootstrapResult bootstrapLocked() {
     return SdlBootstrapResult::Ready;
 }
 
+}
+
+void sdlApplyDefaultControllerHints() {
+    if (!sdlRuntimeAvailable()) return;
+    unsigned int applied = 0;
+    for (const char* hint : kDefaultDisabledHints) {
+        if (SDL_GetHint(hint) == nullptr) {
+            SDL_SetHint(hint, "0");
+            ++applied;
+        }
+    }
+    QLOG("[controller.sdl] default hints applied=%u "
+         "[hidapiPs5=%s wgi=%s enhanced=%s]",
+         applied,
+         hintValueText(SDL_HINT_JOYSTICK_HIDAPI_PS5),
+         hintValueText(SDL_HINT_JOYSTICK_WGI),
+         hintValueText(SDL_HINT_JOYSTICK_ENHANCED_REPORTS));
 }
 
 void sdlPreloadRuntime() { (void)sdlRuntimeAvailable(); }
@@ -148,10 +235,20 @@ void sdlTeardownOnMainThread() {
     if (!g_owned) return;
     SDL_SetJoystickEventsEnabled(g_savedJoystickEvents);
     SDL_SetGamepadEventsEnabled(g_savedGamepadEvents);
+    const ULONGLONG quitStartedMs = GetTickCount64();
     SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
+    const ULONGLONG quitElapsedMs = GetTickCount64() - quitStartedMs;
+    for (size_t i = 0; i < 3; ++i) {
+        if (g_appliedDefaultHint[i]) {
+            SDL_SetHint(kDefaultDisabledHints[i], nullptr);
+            g_appliedDefaultHint[i] = false;
+        }
+    }
     SDL_SetHint(SDL_HINT_JOYSTICK_THREAD,
                 g_hadThreadHint ? g_savedThreadHint : nullptr);
     g_owned = false;
+    QLOG("[controller.sdl] teardown complete in %llums",
+         static_cast<unsigned long long>(quitElapsedMs));
 }
 
 void sdlReleaseForLaunch() {
@@ -191,6 +288,7 @@ void sdlVersionText(char* out, unsigned int capacity) {
 
 #else
 
+void sdlApplyDefaultControllerHints() {}
 void sdlPreloadRuntime() {}
 
 SdlBootstrapResult sdlBootstrapOnMainThread() {

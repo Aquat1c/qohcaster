@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cstdint>
+
 #include "input/InputWorkers.h"
 
 namespace qinput {
@@ -10,6 +12,11 @@ enum class SdlBootstrapResult {
     UnavailableBackend = 2,
     ForeignOwner = 3,
 };
+
+void sdlApplyDefaultControllerHints();
+bool sdlMappingMatchesCandidateGuid(const char* mapping,
+                                    uint32_t mappingLength,
+                                    const char* candidateGuid);
 
 SdlBootstrapResult sdlBootstrapOnMainThread();
 

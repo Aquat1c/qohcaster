@@ -7,6 +7,7 @@
 
 #include <cstring>
 #include "input/DeviceMigration.h"
+#include "input/SdlLifecycle.h"
 
 using namespace qinput;
 
@@ -471,4 +472,24 @@ QNP_TEST(DeviceRequirementsAreDerivedFromTheBoundProbes) {
 
     QNP_CHECK(deviceRequirementsFromProbes(probes, 0).buttons == 0);
     QNP_CHECK(deviceRequirementsFromProbes(nullptr, 4).buttons == 0);
+}
+
+QNP_TEST(SdlMappingGuidMatchesCandidate) {
+    using namespace qinput;
+    const char* hidapiPs5 =
+        "030057564c050000e60c000000016800,*,a:b0,b:b1,leftshoulder:b9,platform:Windows,";
+    const char* dinputPs5Guid = "0300fd574c050000e60c000000000000";
+    const char* hidapiPs5UpperGuid = "030057564C050000E60C000000016800";
+    const uint32_t len = static_cast<uint32_t>(std::strlen(hidapiPs5));
+
+    QNP_CHECK(sdlMappingMatchesCandidateGuid(
+        hidapiPs5, len, "030057564c050000e60c000000016800"));
+    QNP_CHECK(sdlMappingMatchesCandidateGuid(
+        hidapiPs5, len, hidapiPs5UpperGuid));
+    QNP_CHECK(!sdlMappingMatchesCandidateGuid(
+        hidapiPs5, len, dinputPs5Guid));
+    QNP_CHECK(sdlMappingMatchesCandidateGuid(hidapiPs5, len, ""));
+    QNP_CHECK(sdlMappingMatchesCandidateGuid(hidapiPs5, len, nullptr));
+    QNP_CHECK(sdlMappingMatchesCandidateGuid("bad,mapping", 11u, dinputPs5Guid));
+    QNP_CHECK(sdlMappingMatchesCandidateGuid(nullptr, 0u, dinputPs5Guid));
 }

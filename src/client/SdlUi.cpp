@@ -1,6 +1,7 @@
 #include "client/SdlUi.h"
 
 #include "i18n/Tr.h"
+#include "input/SdlLifecycle.h"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -1280,6 +1281,7 @@ bool SdlUi::acquireGamepadNavigation() {
         impl.gamepadForeignOwner = true;
         return false;
     }
+    qinput::sdlApplyDefaultControllerHints();
     if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD)) return false;
     impl.ownsGamepad = true;
     impl.gamepadForeignOwner = false;

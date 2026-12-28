@@ -9,6 +9,7 @@
 
 #include "input/DeviceIdentity.h"
 #include "input/InputWorkers.h"
+#include "input/SdlLifecycle.h"
 
 namespace qinput {
 namespace {
@@ -84,6 +85,7 @@ public:
     void shutdown() override { close(); }
 
     uint32_t enumerate(DeviceCandidate* out, uint32_t capacity) override {
+        const Uint64 enumStartedMs = SDL_GetTicks();
         SDL_UpdateJoysticks();
         int count = 0;
         SDL_JoystickID* ids = SDL_GetJoysticks(&count);
@@ -99,12 +101,13 @@ public:
             ++written;
         }
         SDL_free(ids);
-        QLOG("[controller.sdl] enumerate present=%d reported=%u", count,
-             written);
+        const Uint64 enumElapsedMs = SDL_GetTicks() - enumStartedMs;
+        QLOG("[controller.sdl] enumerate present=%d reported=%u elapsed=%llums",
+             count, written, static_cast<unsigned long long>(enumElapsedMs));
         for (uint32_t i = 0; i < written; ++i) {
             QLOG("[controller.sdl]   [%u] live=%u name='%s' gamepad=%d "
                  "probeOpen=%d axes=%u buttons=%u hats=%u serial=%d path=%d "
-                 "vid=%04X pid=%04X ver=%04X%s%s",
+                 "vid=%04X pid=%04X ver=%04X guid=%s%s%s",
                  i, out[i].liveHandle, out[i].normalizedName,
                  out[i].isGamepad ? 1 : 0, out[i].probeOpened ? 1 : 0,
                  static_cast<unsigned>(out[i].axisCount),
@@ -113,6 +116,7 @@ public:
                  out[i].hasSerial ? 1 : 0,
                  out[i].hasPathFingerprint ? 1 : 0,
                  out[i].vendor, out[i].product, out[i].version,
+                 out[i].guid,
                  out[i].probeError[0] == '\0' ? "" : " probeError=",
                  out[i].probeError);
         }
@@ -122,6 +126,7 @@ public:
     bool open(const DeviceCandidate& candidate, const char* mapping,
               uint32_t mappingLength) override {
         close();
+        const Uint64 openStartedMs = SDL_GetTicks();
         const SDL_JoystickID id =
             static_cast<SDL_JoystickID>(candidate.liveHandle);
         if (SDL_GetJoystickNameForID(id) == nullptr) {
@@ -130,16 +135,31 @@ public:
                  candidate.liveHandle);
             return false;
         }
+        const bool hasProfileMapping =
+            !preferRaw_ && mapping != nullptr && mappingLength > 0;
+        const bool isDbGamepad = SDL_IsGamepad(id);
+        // applying a saved mapping from another driver guid succeeds in sdl and scrambles buttons/triggers
+        const bool useProfileMapping = hasProfileMapping
+            && (sdlMappingMatchesCandidateGuid(mapping, mappingLength,
+                                               candidate.guid)
+                || !isDbGamepad);
+        if (hasProfileMapping && !useProfileMapping) {
+            QLOG("[controller.sdl] open live=%u name='%s': saved mapping "
+                 "savedGuid=%.32s differs from liveGuid=%s; using SDL's "
+                 "built-in mapping for the live driver",
+                 candidate.liveHandle, candidate.normalizedName,
+                 mapping, candidate.guid);
+        }
         QLOG("[controller.sdl] open live=%u name='%s' path=%s isGamepad=%d",
              candidate.liveHandle, candidate.normalizedName,
              preferRaw_
                  ? "raw-joystick (chosen)"
-                 : ((mapping != nullptr && mappingLength > 0)
+                 : (useProfileMapping
                         ? "profile-mapping"
-                        : (SDL_IsGamepad(id) ? "database-mapping"
-                                             : "raw-joystick")),
-             SDL_IsGamepad(id) ? 1 : 0);
-        if (!preferRaw_ && mapping != nullptr && mappingLength > 0) {
+                        : (isDbGamepad ? "database-mapping"
+                                       : "raw-joystick")),
+             isDbGamepad ? 1 : 0);
+        if (useProfileMapping) {
             char bounded[2048];
             const uint32_t length =
                 mappingLength < sizeof(bounded) - 1 ? mappingLength
@@ -170,8 +190,9 @@ public:
                 close();
                 return false;
             }
-            QLOG("[controller.sdl] open OK profile-mapping live=%u",
-                 candidate.liveHandle);
+            QLOG("[controller.sdl] open OK profile-mapping live=%u elapsed=%llums",
+                 candidate.liveHandle,
+                 static_cast<unsigned long long>(SDL_GetTicks() - openStartedMs));
             joystick_ = SDL_GetGamepadJoystick(gamepad_);
         } else if (!preferRaw_ && SDL_IsGamepad(id)) {
             gamepad_ = SDL_OpenGamepad(id);
@@ -189,7 +210,9 @@ public:
                 close();
                 return false;
             }
-            QLOG("[controller.sdl] open OK mapped live=%u", candidate.liveHandle);
+            QLOG("[controller.sdl] open OK mapped live=%u elapsed=%llums",
+                 candidate.liveHandle,
+                 static_cast<unsigned long long>(SDL_GetTicks() - openStartedMs));
             if (!recordOpenMapping(candidate.liveHandle, nullptr)) {
                 close();
                 return false;
@@ -205,11 +228,12 @@ public:
             ownsJoystick_ = true;
             mapping_[0] = '\0';
             QLOG("[controller.sdl] open OK raw live=%u axes=%d buttons=%d "
-                 "hats=%d",
+                 "hats=%d elapsed=%llums",
                  candidate.liveHandle,
                  SDL_GetNumJoystickAxes(joystick_),
                  SDL_GetNumJoystickButtons(joystick_),
-                 SDL_GetNumJoystickHats(joystick_));
+                 SDL_GetNumJoystickHats(joystick_),
+                 static_cast<unsigned long long>(SDL_GetTicks() - openStartedMs));
         }
         openJoystickId_ = static_cast<uint32_t>(id);
         return true;
