@@ -57,6 +57,8 @@ const char* resolveIpv6UnsupportedText();
 
 bool resolveFamilySupported(int family);
 
+std::string describeUdpPortOwner(uint16_t port);
+
 struct ResolvedSample {
     int family = 0;
     uint32_t ipv4BE = 0;
@@ -74,6 +76,7 @@ public:
     UdpSock& operator=(const UdpSock&) = delete;
 
     bool open(uint16_t port);
+    bool openLoopback(uint16_t port = 0);
     bool adopt(SOCKET s);
     SOCKET release();
     void close();

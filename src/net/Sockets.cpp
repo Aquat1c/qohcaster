@@ -4,6 +4,7 @@
 #include "RouteCandidates.h"
 #include "../Log.h"
 #include <iphlpapi.h>
+#include <tlhelp32.h>
 #include <mstcpip.h>
 #include <mswsock.h>
 #include <process.h>
@@ -474,6 +475,96 @@ bool resolveEndpoint(const std::string& hostOrIp, uint16_t port,
     return true;
 }
 
+static std::string processNameForPid(DWORD pid) {
+    wchar_t wide[MAX_PATH * 2]{};
+    HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (proc != nullptr) {
+        DWORD len = static_cast<DWORD>(sizeof(wide) / sizeof(wide[0]));
+        const BOOL ok = QueryFullProcessImageNameW(proc, 0, wide, &len);
+        CloseHandle(proc);
+        if (ok && len > 0) {
+            const wchar_t* base = wide;
+            for (const wchar_t* p = wide; *p != L'\0'; ++p) {
+                if (*p == L'\\' || *p == L'/') base = p + 1;
+            }
+            const int n = WideCharToMultiByte(
+                CP_UTF8, 0, base, -1, nullptr, 0, nullptr, nullptr);
+            if (n > 1) {
+                std::string out(static_cast<size_t>(n - 1), '\0');
+                WideCharToMultiByte(CP_UTF8, 0, base, -1, &out[0], n,
+                                    nullptr, nullptr);
+                return out;
+            }
+        }
+    }
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return {};
+    PROCESSENTRY32W pe{};
+    pe.dwSize = sizeof(pe);
+    std::string out;
+    if (Process32FirstW(snap, &pe)) {
+        do {
+            if (pe.th32ProcessID == pid) {
+                const int n = WideCharToMultiByte(
+                    CP_UTF8, 0, pe.szExeFile, -1, nullptr, 0, nullptr, nullptr);
+                if (n > 1) {
+                    out.resize(static_cast<size_t>(n - 1));
+                    WideCharToMultiByte(CP_UTF8, 0, pe.szExeFile, -1, &out[0],
+                                        n, nullptr, nullptr);
+                }
+                break;
+            }
+        } while (Process32NextW(snap, &pe));
+    }
+    CloseHandle(snap);
+    return out;
+}
+
+std::string describeUdpPortOwner(uint16_t port) {
+    if (port == 0) return {};
+    DWORD size = 0;
+    DWORD rc = GetExtendedUdpTable(nullptr, &size, FALSE, AF_INET,
+                                   UDP_TABLE_OWNER_PID, 0);
+    if (rc != ERROR_INSUFFICIENT_BUFFER && rc != NO_ERROR) return {};
+    std::vector<uint8_t> buf;
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        if (size < sizeof(MIB_UDPTABLE_OWNER_PID))
+            size = sizeof(MIB_UDPTABLE_OWNER_PID);
+        buf.resize(size);
+        rc = GetExtendedUdpTable(buf.data(), &size, FALSE, AF_INET,
+                                 UDP_TABLE_OWNER_PID, 0);
+        if (rc == NO_ERROR) break;
+        if (rc != ERROR_INSUFFICIENT_BUFFER) return {};
+    }
+    if (rc != NO_ERROR) return {};
+
+    const auto* table =
+        reinterpret_cast<const MIB_UDPTABLE_OWNER_PID*>(buf.data());
+    DWORD pids[4]{};
+    size_t count = 0;
+    for (DWORD i = 0; i < table->dwNumEntries && count < 4; ++i) {
+        const MIB_UDPROW_OWNER_PID& row = table->table[i];
+        if (ntohs(static_cast<uint16_t>(row.dwLocalPort)) != port) continue;
+        bool seen = false;
+        for (size_t j = 0; j < count; ++j) {
+            if (pids[j] == row.dwOwningPid) { seen = true; break; }
+        }
+        if (!seen) pids[count++] = row.dwOwningPid;
+    }
+
+    std::string out;
+    for (size_t i = 0; i < count; ++i) {
+        if (i > 0) out += ", ";
+        const std::string name = processNameForPid(pids[i]);
+        if (!name.empty()) {
+            out += name + " (pid=" + std::to_string(pids[i]) + ")";
+        } else {
+            out += "pid=" + std::to_string(pids[i]);
+        }
+    }
+    return out;
+}
+
 bool UdpSock::open(uint16_t port) {
     close();
     _lastErr = 0;
@@ -486,6 +577,35 @@ bool UdpSock::open(uint16_t port) {
     sockaddr_in sa{};
     sa.sin_family = AF_INET;
     sa.sin_addr.s_addr = INADDR_ANY;
+    sa.sin_port = htons(port);
+    if (bind(_s, reinterpret_cast<sockaddr*>(&sa), sizeof(sa)) != 0) {
+        _lastErr = WSAGetLastError();   // capture before close() clobbers it
+        // windows returns WSAEACCES on SO_EXCLUSIVEADDRUSE conflicts
+        if (port != 0 && (_lastErr == WSAEADDRINUSE || _lastErr == WSAEACCES)) {
+            const std::string owner = describeUdpPortOwner(port);
+            QLOG("[udp] bind UDP %u failed err=%d owner=%s",
+                 static_cast<unsigned>(port), _lastErr,
+                 owner.empty() ? "unknown" : owner.c_str());
+        }
+        close();
+        return false;
+    }
+    if (!setNonBlocking(_s)) { _lastErr = WSAGetLastError(); close(); return false; }
+    return true;
+}
+
+bool UdpSock::openLoopback(uint16_t port) {
+    close();
+    _lastErr = 0;
+    _s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (_s == INVALID_SOCKET) { _lastErr = WSAGetLastError(); return false; }
+    disableUdpConnectionReset(_s);
+    tuneUdpBuffers(_s);
+    BOOL excl = TRUE;
+    setsockopt(_s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<char*>(&excl), sizeof(excl));
+    sockaddr_in sa{};
+    sa.sin_family = AF_INET;
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     sa.sin_port = htons(port);
     if (bind(_s, reinterpret_cast<sockaddr*>(&sa), sizeof(sa)) != 0) {
         _lastErr = WSAGetLastError();   // capture before close() clobbers it

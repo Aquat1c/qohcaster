@@ -121,7 +121,7 @@ The caster does not only talk to the address you type. This is everything it con
 |---|---|---|
 | The address you enter, and the peers it leads to | Hosting, joining, spectating | Match and spectator traffic |
 | `delthas.fr:14763` | When hole punching runs | Public punch service that introduces two machines. It carries no match traffic. Override with `QOH99_PUNCH_RELAY_OVERRIDE`. |
-| `stun.l.google.com:19302`, `stun1.l.google.com:19302`, `stun.cloudflare.com:3478`, `stun.stunprotocol.org:3478` | When discovering your public endpoint | STUN binding fallback to learn your external IPv4 address. |
+| `stun.l.google.com:19302`, `stun1.l.google.com:19302`, `stun.cloudflare.com:3478`, `stun.nextcloud.com:3478` | When discovering your public endpoint | STUN binding fallback to learn your external IPv4 address. |
 | `https://api.ipify.org/`, then `https://ipv4.icanhazip.com/` | Each caster launch | Detects your public IP so it can be shown and copied. Override with `QOH99_PUBLIC_IP_OVERRIDE`. |
 | Your router only: PCP / NAT-PMP (port 5351), UPnP-IGD (SSDP `239.255.255.250:1900`, then HTTP) | While hosting | Opens your host and spectator ports |
 

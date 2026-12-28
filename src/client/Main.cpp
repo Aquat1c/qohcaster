@@ -17,6 +17,7 @@
 #include <limits>
 #include <string>
 #include <chrono>
+#include <deque>
 #include <future>
 #include "CrashDump.h"
 #include <map>
@@ -33,6 +34,7 @@
 #include "../net/Autopunch.h"
 #include "../net/AutopunchPeerSet.h"
 #include "../net/AutopunchSession.h"
+#include "../net/ControlDatagramForward.h"
 #include "../net/RelayClient.h"
 #include "../net/RelayRoute.h"
 #include "../net/RouteRttEstimator.h"
@@ -552,7 +554,8 @@ void initSessionLog() {
     qoh99::Log::get().openUtf8(g_sessionDir + "\\client.log");
     if (!qoh99::Log::quietRequested()) qoh99::Log::get().issue();
     qcrash::install(g_sessionDir, "caster");
-    QLOG("qoh99caster client log  built " __DATE__ " " __TIME__ "  session=%s", g_sessionDir.c_str());
+    QLOG("qoh99caster %s client log  built " __DATE__ " " __TIME__ "  session=%s",
+         qclient::ui::kCasterVersion, g_sessionDir.c_str());
     if (g_sessionLogWriterLease.markerPath.empty()) {
         QLOG("[log-archive] caster writer marker unavailable; this session "
              "will be retained if an unexpected exit prevents normal cleanup");
@@ -938,6 +941,13 @@ struct HostControlEndpoint {
     UdpSock sidecarControlSocket;
     qnet::UdpControlListener sidecarControlListener;
     bool sidecarControlIngress = false;
+    UdpControlLink::ForeignSink dataSink;
+    UdpSock forwardSocket;
+    bool receiveHandedToGame = false;
+    bool punchPausedForRendezvous = false;
+    uint64_t forwardedControlRx = 0;
+    uint64_t forwardedPunchRx = 0;
+    uint64_t forwardedBadFrames = 0;
     // one punch window per remote mapping: a shared session let a later viewer replace an earlier one
     qnet::autopunch::AutopunchSession punch;
     qnet::autopunch::AutopunchPeerSet punchPeers;
@@ -958,11 +968,21 @@ struct HostControlEndpoint {
 
     bool open(uint16_t advertisedPort, std::string& error) {
         if (!socket.open(advertisedPort)) {
-            error = "UDP port " + std::to_string(advertisedPort)
-                  + " is already in use - another app may own it (another netplay tool "
-                    "uses 10800 by default). Close it or pick another port.\n"
-                    "Check: netstat -ano | findstr "
-                  + std::to_string(advertisedPort);
+            const std::string owner = qnet::describeUdpPortOwner(advertisedPort);
+            QLOG("[host-control] UDP %u bind failed err=%d owner=%s",
+                 static_cast<unsigned>(advertisedPort), socket.lastError(),
+                 owner.empty() ? "unknown" : owner.c_str());
+            if (!owner.empty()) {
+                error = "UDP port " + std::to_string(advertisedPort)
+                      + " is already in use by " + owner
+                      + ". Close it or pick another port.";
+            } else {
+                error = "UDP port " + std::to_string(advertisedPort)
+                      + " is already in use - another app may own it (another netplay tool "
+                        "uses 10800 by default). Close it or pick another port.\n"
+                        "Check: netstat -ano | findstr "
+                      + std::to_string(advertisedPort);
+            }
             return false;
         }
         listener.open(socket);
@@ -970,44 +990,11 @@ struct HostControlEndpoint {
         listener.setTick([this]() { servicePunch(); });
         listener.setForeignSink(
             [this](const uint8_t* bytes, size_t length, const Endpoint& from) {
-                const uint64_t nowMs = nowUs() / 1000ull;
-                qnet::autopunch::PunchMappingResult mappingResult{};
-                if (punchPeers.handleInboundMapping(
-                        bytes, length, from, nowMs, mappingResult)) {
-                    qnet::autopunch::Mapping mapping{};
-                    if (qnet::autopunch::decodeMapping(
-                            bytes, length, mapping)
-                        && (mappingResult
-                                == qnet::autopunch::PunchMappingResult::AcceptedNew
-                            || mappingResult
-                                == qnet::autopunch::PunchMappingResult::Refreshed
-                            || mappingResult
-                                == qnet::autopunch::PunchMappingResult::Rebound)) {
-                        Endpoint peer{};
-                        peer.sa.sin_addr.s_addr = mapping.ipv4NetworkOrder;
-                        peer.sa.sin_port = htons(mapping.natPort);
-                        QLOG("[host-control] punch mapping peer=%s result=%u "
-                             "tracked=%zu internalPort=%u",
-                             peer.str().c_str(),
-                             static_cast<unsigned>(mappingResult),
-                             punchPeers.size(),
-                             static_cast<unsigned>(mapping.internalPort));
-                    } else {
-                        QLOG("[host-control] punch mapping rejected result=%u "
-                             "tracked=%zu",
-                             static_cast<unsigned>(mappingResult),
-                             punchPeers.size());
-                    }
-                    punchPeers.service(
-                        [](void* context, const Endpoint& destination,
-                           const void* payload, size_t payloadLength) -> bool {
-                            return static_cast<UdpSock*>(context)->sendTo(
-                                destination, payload, payloadLength);
-                        },
-                        &socket, nowMs);
+                if (dataSink) {
+                    dataSink(bytes, length, from);
                     return;
                 }
-                (void)punchPeers.handleProbe(bytes, length, from, nowMs);
+                handleForeignPunch(bytes, length, from);
             });
 
         Endpoint relay{};
@@ -1023,6 +1010,135 @@ struct HostControlEndpoint {
              punchStatus.c_str());
         error.clear();
         return true;
+    }
+
+    void handleForeignPunch(const uint8_t* bytes, size_t length,
+                            const Endpoint& from) {
+        const uint64_t nowMs = nowUs() / 1000ull;
+        qnet::autopunch::PunchMappingResult mappingResult{};
+        if (punchPeers.handleInboundMapping(
+                bytes, length, from, nowMs, mappingResult)) {
+            qnet::autopunch::Mapping mapping{};
+            if (qnet::autopunch::decodeMapping(bytes, length, mapping)
+                && (mappingResult
+                        == qnet::autopunch::PunchMappingResult::AcceptedNew
+                    || mappingResult
+                        == qnet::autopunch::PunchMappingResult::Refreshed
+                    || mappingResult
+                        == qnet::autopunch::PunchMappingResult::Rebound)) {
+                Endpoint peer{};
+                peer.sa.sin_addr.s_addr = mapping.ipv4NetworkOrder;
+                peer.sa.sin_port = htons(mapping.natPort);
+                QLOG("[host-control] punch mapping peer=%s result=%u "
+                     "tracked=%zu internalPort=%u",
+                     peer.str().c_str(),
+                     static_cast<unsigned>(mappingResult),
+                     punchPeers.size(),
+                     static_cast<unsigned>(mapping.internalPort));
+            } else {
+                QLOG("[host-control] punch mapping rejected result=%u "
+                     "tracked=%zu",
+                     static_cast<unsigned>(mappingResult),
+                     punchPeers.size());
+            }
+            punchPeers.service(
+                [](void* context, const Endpoint& destination,
+                   const void* payload, size_t payloadLength) -> bool {
+                    return static_cast<UdpSock*>(context)->sendTo(
+                        destination, payload, payloadLength);
+                },
+                &socket, nowMs);
+            return;
+        }
+        (void)punchPeers.handleProbe(bytes, length, from, nowMs);
+    }
+
+    bool enterGameReceiveOwnership(uint16_t& outForwardPort) {
+        outForwardPort = 0;
+        if (!forwardSocket.openLoopback(0)) {
+            QLOG("[host-control] loopback forward bind failed err=%d",
+                 forwardSocket.lastError());
+            return false;
+        }
+        outForwardPort = forwardSocket.boundPort();
+        receiveHandedToGame = true;
+        forwardedControlRx = 0;
+        forwardedPunchRx = 0;
+        forwardedBadFrames = 0;
+        listener.setInjectedPump(
+            [this](qnet::UdpControlListener& injected) {
+                uint8_t frame[qnet::kControlForwardHeaderBytes
+                              + qnet::kControlForwardMaxPayload];
+                Endpoint loopFrom{};
+                for (;;) {
+                    const int n = forwardSocket.recvFrom(
+                        frame, sizeof(frame), loopFrom);
+                    if (n <= 0) break;
+                    uint32_t srcIpBE = 0;
+                    uint16_t srcPortBE = 0;
+                    const uint8_t* payload = nullptr;
+                    size_t payloadLen = 0;
+                    if (!qnet::decodeControlForwardDatagram(
+                            frame, static_cast<size_t>(n),
+                            srcIpBE, srcPortBE, payload, payloadLen)) {
+                        ++forwardedBadFrames;
+                        if (forwardedBadFrames <= 4) {
+                            QLOG("[host-control] forwarded bad frame #%llu "
+                                 "bytes=%d",
+                                 static_cast<unsigned long long>(
+                                     forwardedBadFrames),
+                                 n);
+                        }
+                        continue;
+                    }
+                    Endpoint peerFrom{};
+                    peerFrom.sa.sin_family = AF_INET;
+                    peerFrom.sa.sin_addr.s_addr = srcIpBE;
+                    peerFrom.sa.sin_port = srcPortBE;
+                    if (qnet::isControlDatagram(payload, payloadLen)) {
+                        ++forwardedControlRx;
+                        if (forwardedControlRx <= 4) {
+                            QLOG("[host-control] forwarded rx #%llu "
+                                 "kind=q99n bytes=%zu from=%s",
+                                 static_cast<unsigned long long>(
+                                     forwardedControlRx),
+                                 payloadLen, peerFrom.str().c_str());
+                        }
+                        injected.offerDatagram(payload, payloadLen, peerFrom);
+                    } else {
+                        ++forwardedPunchRx;
+                        if (forwardedPunchRx <= 4) {
+                            QLOG("[host-control] forwarded rx #%llu "
+                                 "kind=punch bytes=%zu from=%s",
+                                 static_cast<unsigned long long>(
+                                     forwardedPunchRx),
+                                 payloadLen, peerFrom.str().c_str());
+                        }
+                        handleForeignPunch(payload, payloadLen, peerFrom);
+                    }
+                }
+            },
+            [this](int waitMs) {
+                (void)forwardSocket.waitReadable(waitMs);
+            });
+        QLOG("[host-control] receive handed to game on UDP %u; forwarding via "
+             "127.0.0.1:%u",
+             static_cast<unsigned>(socket.boundPort()),
+             static_cast<unsigned>(outForwardPort));
+        return true;
+    }
+
+    void leaveGameReceiveOwnership() {
+        if (!receiveHandedToGame) return;
+        listener.setInjectedPump({});
+        forwardSocket.close();
+        receiveHandedToGame = false;
+        QLOG("[host-control] receive ownership restored on UDP %u "
+             "(forwardedControl=%llu forwardedPunch=%llu badFrames=%llu)",
+             static_cast<unsigned>(socket.boundPort()),
+             static_cast<unsigned long long>(forwardedControlRx),
+             static_cast<unsigned long long>(forwardedPunchRx),
+             static_cast<unsigned long long>(forwardedBadFrames));
     }
 
     void armPunch(const Endpoint& relay) {
@@ -1156,6 +1272,7 @@ struct HostControlEndpoint {
     }
 
     void servicePunch() {
+        if (punchPausedForRendezvous) return;
         const uint64_t nowMs = nowUs() / 1000ull;
         if (!punchReady) retryPunchLookup(nowMs);
         if (!punchReady || punchHeld(nowMs)) return;
@@ -1174,9 +1291,12 @@ struct HostControlEndpoint {
         ++serviceCalls;
         if (nowMs >= nextServiceEvidenceMs) {
             const qnet::autopunch::SessionStats& stats = punch.stats();
+            const qnet::autopunch::PunchPeerStats& pstats = punchPeers.stats();
             QLOG("[host-control] service alive local=%u calls=%llu "
                  "registers=%u trackedMappings=%zu datagrams=%llu "
                  "hellos=%llu foreign=%llu links=%zu capacityRejects=%u "
+                 "punchTx=%u sweepTx=%u probesRx=%u shiftedRx=%u "
+                 "mapAccept=%u mapReject=%u "
                  "sidecarIngress=%d sidecarDatagrams=%llu sidecarHellos=%llu "
                  "sidecarLinks=%zu",
                  static_cast<unsigned>(socket.boundPort()),
@@ -1189,6 +1309,9 @@ struct HostControlEndpoint {
                  static_cast<unsigned long long>(
                      listener.foreignDatagramsReceived()),
                  listener.liveLinks(), listener.rejectedForCapacity(),
+                 pstats.punchesSent, pstats.sweepPunchesSent,
+                 pstats.probesReceived, pstats.shiftedPortProbesLearned,
+                 pstats.mappingsAccepted, pstats.mappingsRejected,
                  sidecarControlIngress ? 1 : 0,
                  static_cast<unsigned long long>(
                      sidecarControlListener.datagramsReceived()),
@@ -1237,7 +1360,7 @@ bool dialHostControl(UdpSock& socket, const Endpoint& advertised,
 
     const bool ok = qnet::dialControlLink(
         socket, advertised, punchReady ? &relay : nullptr, budgetMs, link,
-        tick, error);
+        tick, error, &lastStatus);
     Endpoint lastMapping{};
     lastMapping.sa.sin_addr.s_addr =
         lastStatus.lastMappingIpv4NetworkOrder;
@@ -1255,7 +1378,8 @@ bool dialHostControl(UdpSock& socket, const Endpoint& advertised,
         QLOG("[control-dial] purpose=%s stage=established peer=%s "
              "elapsedMs=%llu peerMapping=%d mappingRx=%u mappingReject=%u "
              "targetMismatch=%u externalAlias=%u sameIpAlternate=%u lastMapping=%s "
-             "lastInternal=%u hellos=%u acks=%u foreign=%u rejected=%u",
+             "lastInternal=%u hellos=%u acks=%u foreign=%u rejected=%u "
+             "punchesOut=%u sweepOut=%u punchesIn=%u shiftedIn=%u",
              purpose, link.peer().str().c_str(),
              static_cast<unsigned long long>(lastStatus.elapsedMs),
              lastStatus.peerMappingKnown ? 1 : 0,
@@ -1266,7 +1390,9 @@ bool dialHostControl(UdpSock& socket, const Endpoint& advertised,
              lastMappingText.c_str(),
              static_cast<unsigned>(lastStatus.lastMappingInternalPort),
              link.stats().hellosSent, link.stats().helloAcksReceived,
-             link.stats().foreignDatagrams, link.stats().rejected);
+             link.stats().foreignDatagrams, link.stats().rejected,
+             lastStatus.punchesSent, lastStatus.sweepPunchesSent,
+             lastStatus.punchesReceived, lastStatus.shiftedPortProbesLearned);
     } else {
         if (!punchReady && !error.empty())
             error += " (" + relayError + ")";
@@ -1282,6 +1408,7 @@ bool dialHostControl(UdpSock& socket, const Endpoint& advertised,
              "sameIpAlternate=%u "
              "lastMapping=%s lastInternal=%u hellos=%u acks=%u "
              "foreign=%u rejected=%u sendFailures=%u socketError=%d "
+             "punchesOut=%u sweepOut=%u punchesIn=%u shiftedIn=%u "
              "reason='%s'",
              purpose, advertised.str().c_str(),
              static_cast<unsigned long long>(lastStatus.elapsedMs),
@@ -1295,6 +1422,8 @@ bool dialHostControl(UdpSock& socket, const Endpoint& advertised,
              link.stats().hellosSent, link.stats().helloAcksReceived,
              link.stats().foreignDatagrams, link.stats().rejected,
              link.stats().sendFailures, link.lastError(),
+             lastStatus.punchesSent, lastStatus.sweepPunchesSent,
+             lastStatus.punchesReceived, lastStatus.shiftedPortProbesLearned,
              error.c_str());
     }
     return ok;
@@ -1503,7 +1632,8 @@ void emitSessionPreamble() {
               gameDirW.empty() ? std::wstring() : gameDirW + L"\\ddraw.dll");
     addModule(L"SDL3.dll", exeDirW + L"SDL3.dll");
 
-    context.extra = "sessionDir=" + g_sessionDir
+    context.extra = "version=" + std::string(qclient::ui::kCasterVersion)
+                  + " sessionDir=" + g_sessionDir
                   + " stateRootSource=" + qpath::stateRootSource();
 
     qplat::writeSessionPreamble(context, [](const std::string& line) {
@@ -1737,6 +1867,8 @@ qipc::IpcConfig baseConfig(const Settings& s, uint8_t mode, uint8_t isHost, uint
     std::memset(c.reservedV22, 0, sizeof(c.reservedV22));
     c.spectatorClientPublisherGeneration = 0;
     c.spectatorClientPublisherNonce = 0;
+    c.spectatorJoinLatest = 0;
+    c.controlForwardPort = 0;
     initializeIpcPlayerIdentityDefaults(c, s.nickname);
     {
         const bool spectator = mode == qipc::MODE_SPECTATOR;
@@ -2893,11 +3025,84 @@ struct RouteProbeService {
     }
 };
 
-bool svcPumpUdp(UdpSock& udp, RouteProbeService& svc, std::string& error) {
+struct SharedDatagram {
+    std::vector<uint8_t> bytes;
+    Endpoint from{};
+};
+
+struct SharedUdpContext {
+    std::deque<SharedDatagram> foreign;
+    std::function<void(const uint8_t*, size_t, const Endpoint&)> offerControl;
+    uint64_t controlOffered = 0;
+    uint64_t foreignQueued = 0;
+    uint64_t foreignDelivered = 0;
+    uint64_t foreignDropped = 0;
+
+    void push(const uint8_t* bytes, size_t length, const Endpoint& from) {
+        if (bytes == nullptr || length == 0) return;
+        if (foreign.size() >= 256u) {
+            ++foreignDropped;
+            return;
+        }
+        SharedDatagram dg;
+        dg.bytes.assign(bytes, bytes + length);
+        dg.from = from;
+        foreign.push_back(std::move(dg));
+        ++foreignQueued;
+    }
+
+    void logSummary(const char* role) const {
+        QLOG("[shared-udp] role=%s summary controlOffered=%llu "
+             "foreignQueued=%llu foreignDelivered=%llu foreignDropped=%llu",
+             role,
+             static_cast<unsigned long long>(controlOffered),
+             static_cast<unsigned long long>(foreignQueued),
+             static_cast<unsigned long long>(foreignDelivered),
+             static_cast<unsigned long long>(foreignDropped));
+    }
+};
+
+int recvSharedUdp(UdpSock& udp, SharedUdpContext* shared,
+                  void* buf, size_t cap, Endpoint& from) {
+    if (shared != nullptr && !shared->foreign.empty()) {
+        SharedDatagram dg = std::move(shared->foreign.front());
+        shared->foreign.pop_front();
+        const size_t n = dg.bytes.size() < cap ? dg.bytes.size() : cap;
+        std::memcpy(buf, dg.bytes.data(), n);
+        from = dg.from;
+        ++shared->foreignDelivered;
+        return static_cast<int>(n);
+    }
+    for (;;) {
+        const int n = udp.recvFrom(buf, cap, from);
+        if (n <= 0) return n;
+        if (shared != nullptr && shared->offerControl
+            && qnet::isControlDatagram(static_cast<const uint8_t*>(buf),
+                                       static_cast<size_t>(n))) {
+            ++shared->controlOffered;
+            shared->offerControl(static_cast<const uint8_t*>(buf),
+                                 static_cast<size_t>(n), from);
+            continue;
+        }
+        return n;
+    }
+}
+
+int drainSharedNonControl(UdpSock& udp, SharedUdpContext* shared) {
+    if (shared == nullptr) return udp.drain();
+    uint8_t buf[2048];
+    Endpoint from{};
+    int count = 0;
+    while (recvSharedUdp(udp, shared, buf, sizeof(buf), from) > 0) ++count;
+    return count;
+}
+
+bool svcPumpUdp(UdpSock& udp, RouteProbeService& svc, std::string& error,
+                SharedUdpContext* shared = nullptr) {
     uint8_t packet[qnetplay::wire::kMaxDatagramSize];
     for (int i = 0; i < 64; ++i) {
         Endpoint source;
-        const int n = udp.recvFrom(packet, sizeof(packet), source);
+        const int n = recvSharedUdp(udp, shared, packet, sizeof(packet), source);
         if (n < 0) {
             error = "UDP receive failed during route probing";
             return false;
@@ -2911,7 +3116,20 @@ bool svcPumpUdp(UdpSock& udp, RouteProbeService& svc, std::string& error) {
 
 bool mappedMatchCandidate(const HostPortMaps& maps,
                           qnet::CandidateEndpoint& out) {
-    const qnet::portmap::MappingStatus status = maps.match.status();
+    qnet::portmap::MappingStatus status = maps.match.status();
+    if (status.state != qnet::portmap::MappingState::Mapped
+        || status.externalPort == 0 || status.cgnatSuspected) {
+        status = maps.control.status();
+        if (status.state == qnet::portmap::MappingState::Mapped
+            && status.externalPort != 0 && !status.cgnatSuspected) {
+            static std::atomic<bool> loggedFallback{false};
+            if (!loggedFallback.exchange(true)) {
+                QLOG("[host] advertising control UPnP mapping as direct "
+                     "match candidate (extPort=%u)",
+                     static_cast<unsigned>(status.externalPort));
+            }
+        }
+    }
     if (status.state != qnet::portmap::MappingState::Mapped
         || status.externalPort == 0 || status.cgnatSuspected) {
         return false;
@@ -3025,7 +3243,8 @@ bool raceDirectCandidates(UdpSock& udp, RouteProbeService& svc,
                           const uint8_t* routeIds, size_t count,
                           uint32_t localPublicIpv4BE,
                           uint32_t peerPublicIpv4BE,
-                          RaceOutcome& outcome, std::string& error) {
+                          RaceOutcome& outcome, std::string& error,
+                          SharedUdpContext* shared = nullptr) {
     if (count == 0) return false;
     svc.clearTargets();
     for (size_t i = 0; i < count; ++i) {
@@ -3033,6 +3252,10 @@ bool raceDirectCandidates(UdpSock& udp, RouteProbeService& svc,
         dest.sa.sin_family = AF_INET;
         dest.sa.sin_addr.s_addr = candidates[i].ipv4BE;
         dest.sa.sin_port = candidates[i].portBE;
+        QLOG("[route-race] candidate[%zu] id=%u kind=%u ep=%s",
+             i, static_cast<unsigned>(routeIds[i]),
+             static_cast<unsigned>(candidates[i].kind),
+             dest.str().c_str());
         svc.addTarget(routeIds[i],
                       static_cast<uint8_t>(
                           qnet::candidateBaseLabel(candidates[i].kind)),
@@ -3047,7 +3270,7 @@ bool raceDirectCandidates(UdpSock& udp, RouteProbeService& svc,
         const uint64_t elapsedMs = nowUs() / 1000 - startedMs;
         if (elapsedMs > kRaceWindowMs) break;
         svc.pumpProbes(udp);
-        if (!svcPumpUdp(udp, svc, error)) return false;
+        if (!svcPumpUdp(udp, svc, error, shared)) return false;
 
         if (elapsedMs >= kSettleMs) {
             qnet::RouteCandidate scored[qnet::kMaxRouteCandidates] = {};
@@ -3124,7 +3347,8 @@ bool autopunchFallbackPass(UdpSock& udp, RouteProbeService& svc,
                            uint16_t localPort,
                            uint32_t peerIpv4BE, uint16_t peerPortBE,
                            qnet::autopunch::AutopunchSession& session,
-                           AutopunchOutcome& outcome, std::string& error) {
+                           AutopunchOutcome& outcome, std::string& error,
+                           SharedUdpContext* shared = nullptr) {
     Endpoint relay{};
     std::string relayError;
     if (!autopunchRelayEndpoint(relay, relayError)) {
@@ -3167,7 +3391,7 @@ bool autopunchFallbackPass(UdpSock& udp, RouteProbeService& svc,
             uint8_t buffer[2048];
             Endpoint from{};
             const int received =
-                udp.recvFrom(buffer, sizeof(buffer), from);
+                recvSharedUdp(udp, shared, buffer, sizeof(buffer), from);
             if (received <= 0) break;
             if (session.handleInbound(buffer, static_cast<size_t>(received),
                                       from, nowMs)) {
@@ -3205,20 +3429,23 @@ bool autopunchFallbackPass(UdpSock& udp, RouteProbeService& svc,
 bool driveUdpCore(UdpSock& udp, qnetplay::NetplayCore& core,
                   uint64_t nowMs, std::string& error,
                   RouteProbeService* probes,
-                  qnet::autopunch::AutopunchSession* punch = nullptr);
+                  qnet::autopunch::AutopunchSession* punch = nullptr,
+                  SharedUdpContext* shared = nullptr);
 
 bool sampleCommittedRoute(UdpSock& udp, RouteProbeService& svc,
                           qnetplay::NetplayCore* core, uint8_t label,
                           const Endpoint& dest, const char* role,
-                          std::string& error) {
+                          std::string& error,
+                          SharedUdpContext* shared = nullptr) {
     svc.addTarget(kCommittedRouteId, label, dest);
     const uint64_t startedMs = nowUs() / 1000;
     while (nowUs() / 1000 - startedMs < 2000) {
         svc.pumpProbes(udp);
         if (core != nullptr) {
-            if (!driveUdpCore(udp, *core, nowUs() / 1000, error, &svc))
+            if (!driveUdpCore(udp, *core, nowUs() / 1000, error, &svc, nullptr,
+                              shared))
                 return false;
-        } else if (!svcPumpUdp(udp, svc, error)) {
+        } else if (!svcPumpUdp(udp, svc, error, shared)) {
             return false;
         }
         if (svc.windowComplete(kCommittedRouteId)) break;
@@ -3393,7 +3620,8 @@ RecommendationScreenResult recommendationScreen(
         int peerRequiredFrames,
         int& delay, int& rollback,
         int authMaxDelay, int authMaxRollback,
-        std::string& peerMessage) {
+        std::string& peerMessage,
+        SharedUdpContext* shared = nullptr) {
     struct FreezeOnExit {
         RouteProbeService& svc;
         ~FreezeOnExit() { svc.freezeTarget(kCommittedRouteId); }
@@ -3417,7 +3645,7 @@ RecommendationScreenResult recommendationScreen(
     for (;;) {
         if (!rec.windowComplete) svc.pumpProbes(udp, 25000);
         std::string dropError;
-        if (!svcPumpUdp(udp, svc, dropError)) {
+        if (!svcPumpUdp(udp, svc, dropError, shared)) {
             peerMessage = dropError.empty()
                 ? "The game connection failed during match settings."
                 : dropError;
@@ -3666,7 +3894,8 @@ void sendRendezvous(UdpSock& udp, const Endpoint& destination,
 bool driveUdpCore(UdpSock& udp, qnetplay::NetplayCore& core,
                   uint64_t nowMs, std::string& error,
                   RouteProbeService* probes,
-                  qnet::autopunch::AutopunchSession* punch) {
+                  qnet::autopunch::AutopunchSession* punch,
+                  SharedUdpContext* shared) {
     if (punch != nullptr && punch->configured()) {
         punch->service(
             [](void* context, const Endpoint& destination, const void* bytes,
@@ -3691,7 +3920,7 @@ bool driveUdpCore(UdpSock& udp, qnetplay::NetplayCore& core,
     uint8_t packet[qnetplay::wire::kMaxDatagramSize];
     for (int i = 0; i < 64; ++i) {
         Endpoint source;
-        int n = udp.recvFrom(packet, sizeof(packet), source);
+        int n = recvSharedUdp(udp, shared, packet, sizeof(packet), source);
         if (n < 0) {
             error = "UDP rendezvous receive failed";
             return false;
@@ -3731,7 +3960,8 @@ bool clientUdpRendezvous(UdpSock& udp, const Endpoint& host,
                          std::string& error,
                          RouteProbeService* svc = nullptr,
                          uint8_t committedLabel = 0,
-                         qnet::autopunch::AutopunchSession* punch = nullptr) {
+                         qnet::autopunch::AutopunchSession* punch = nullptr,
+                         SharedUdpContext* shared = nullptr) {
     qnetplay::CoreConfig config{};
     config.localRole = qnetplay::wire::PeerRole::Client;
     config.localPlayer = negotiated.hostPlayer == 1 ? 1 : 0;
@@ -3747,7 +3977,8 @@ bool clientUdpRendezvous(UdpSock& udp, const Endpoint& host,
     const uint64_t deadline = nowUs() / 1000 + 10000;
     while (nowUs() / 1000 < deadline) {
         const uint64_t nowMs = nowUs() / 1000;
-        if (!driveUdpCore(udp, core, nowMs, error, svc, punch)) return false;
+        if (!driveUdpCore(udp, core, nowMs, error, svc, punch, shared))
+            return false;
         if (core.isEstablished()) {
             lockedPeer = core.peerEndpoint();
             if (svc != nullptr) {
@@ -3756,7 +3987,7 @@ bool clientUdpRendezvous(UdpSock& udp, const Endpoint& host,
                     : directLabelForPeer(lockedPeer.ipv4, false);
                 return sampleCommittedRoute(
                     udp, *svc, &core, label,
-                    toSocketEndpoint(lockedPeer), "client", error);
+                    toSocketEndpoint(lockedPeer), "client", error, shared);
             }
             return true;
         }
@@ -3775,7 +4006,10 @@ bool hostUdpRendezvous(ControlLink& ctrl, PumpCtx& pump, UdpSock& udp,
                        qnetplay::Endpoint& lockedPeer,
                        TuningProposal& proposal,
                        std::string& error,
-                       RouteProbeService* svc = nullptr) {
+                       RouteProbeService* svc = nullptr,
+                       const qnet::CandidateEndpoint* clientCandidates = nullptr,
+                       size_t clientCandidateCount = 0,
+                       SharedUdpContext* shared = nullptr) {
     qnetplay::CoreConfig config{};
     config.localRole = qnetplay::wire::PeerRole::Host;
     config.localPlayer = negotiated.hostPlayer == 1 ? 0 : 1;
@@ -3792,15 +4026,73 @@ bool hostUdpRendezvous(ControlLink& ctrl, PumpCtx& pump, UdpSock& udp,
     config.handshakeTimeoutMs = kHostRendezvousMs + 1000;
     qnetplay::NetplayCore core(config);
 
+    // send an initial punch probe to the known peer and advertised candidates to open our nat pinhole immediately
+    {
+        const uint8_t probe[qnet::autopunch::kPunchBytes] = {
+            qnet::autopunch::kPunchByte
+        };
+        size_t sentProbes = 0;
+        if (tcpPeer.sa.sin_addr.s_addr != 0 && tcpPeer.sa.sin_port != 0) {
+            if (udp.sendTo(tcpPeer, probe, sizeof(probe))) ++sentProbes;
+        }
+        for (size_t i = 0; i < clientCandidateCount; ++i) {
+            if (clientCandidates[i].ipv4BE == 0
+                || clientCandidates[i].portBE == 0) {
+                continue;
+            }
+            Endpoint ep{};
+            ep.sa.sin_family = AF_INET;
+            ep.sa.sin_addr.s_addr = clientCandidates[i].ipv4BE;
+            ep.sa.sin_port = clientCandidates[i].portBE;
+            if (udp.sendTo(ep, probe, sizeof(probe))) ++sentProbes;
+        }
+        QLOG("[autopunch] host proactive probes sent=%zu peer=%s candidates=%zu",
+             sentProbes, tcpPeer.str().c_str(), clientCandidateCount);
+    }
+
     qnet::autopunch::AutopunchSession hostPunch;
+    struct HostPunchSummaryGuard {
+        qnet::autopunch::AutopunchSession& session;
+        ~HostPunchSummaryGuard() {
+            const qnet::autopunch::SessionStats st = session.stats();
+            QLOG("[autopunch] host pass done discovered=%d reachable=%d "
+                 "mapped=%s registers=%u lookups=%u mappings=%u rejected=%u "
+                 "punchesOut=%u sweepOut=%u punchesIn=%u shiftedIn=%u",
+                 session.havePeerMapping() ? 1 : 0,
+                 session.peerReachable() ? 1 : 0,
+                 session.havePeerMapping()
+                     ? session.peerMapping().str().c_str() : "none",
+                 st.registersSent, st.lookupsSent, st.mappingsReceived,
+                 st.mappingsRejected, st.punchesSent, st.sweepPunchesSent,
+                 st.punchesReceived, st.shiftedPortProbesLearned);
+        }
+    } hostPunchSummary{hostPunch};
     {
         Endpoint punchRelay{};
         std::string punchRelayError;
         if (autopunchRelayEndpoint(punchRelay, punchRelayError)) {
             hostPunch.configure(udp.boundPort(), punchRelay);
             hostPunch.setAlias(qnet::autopunch::randomAlias());
-            QLOG("[autopunch] host registering localPort=%u relay=%s",
+            uint16_t targetPort = ntohs(tcpPeer.sa.sin_port);
+            bool havePublicCandidate = false;
+            for (size_t i = 0; i < clientCandidateCount; ++i) {
+                if (clientCandidates[i].portBE == 0) continue;
+                if (clientCandidates[i].kind
+                    == qnet::CandidateKind::PublicObserved) {
+                    targetPort = ntohs(clientCandidates[i].portBE);
+                    havePublicCandidate = true;
+                    break;
+                }
+                if (!havePublicCandidate && targetPort == 0)
+                    targetPort = ntohs(clientCandidates[i].portBE);
+            }
+            if (tcpPeer.sa.sin_addr.s_addr != 0 && targetPort != 0) {
+                hostPunch.setTarget(tcpPeer.sa.sin_addr.s_addr, targetPort);
+            }
+            QLOG("[autopunch] host registering localPort=%u target=%08X:%u relay=%s",
                  static_cast<unsigned>(udp.boundPort()),
+                 static_cast<unsigned>(tcpPeer.sa.sin_addr.s_addr),
+                 static_cast<unsigned>(targetPort),
                  punchRelay.str().c_str());
         } else {
             QLOG("[autopunch] host pass unavailable: %s",
@@ -3815,7 +4107,7 @@ bool hostUdpRendezvous(ControlLink& ctrl, PumpCtx& pump, UdpSock& udp,
     uint64_t deadline = nowUs() / 1000 + kHostRendezvousMs;
     while (nowUs() / 1000 < deadline) {
         const uint64_t nowMs = nowUs() / 1000;
-        if (!driveUdpCore(udp, core, nowMs, error, svc, &hostPunch))
+        if (!driveUdpCore(udp, core, nowMs, error, svc, &hostPunch, shared))
             return false;
         if (!punchLogged && hostPunch.havePeerMapping()) {
             punchLogged = true;
@@ -3828,7 +4120,8 @@ bool hostUdpRendezvous(ControlLink& ctrl, PumpCtx& pump, UdpSock& udp,
             samplingStarted = true;
             if (!sampleCommittedRoute(udp, *svc, &core,
                                       directLabelForPeer(peer.ipv4, false),
-                                      toSocketEndpoint(peer), "host", error)) {
+                                      toSocketEndpoint(peer), "host", error,
+                                      shared)) {
                 return false;
             }
             deadline = nowUs() / 1000 + kProposalWaitMs;
@@ -7584,7 +7877,8 @@ bool launchOnlineSynchronized(
     std::shared_ptr<HostControlEndpoint> liveListener = {},
     const SpectateInfo* liveInfo = nullptr,
     SidecarLaunch* sidecar = nullptr,
-    ClientPrivateSidecarLaunch* clientPrivateSidecar = nullptr)
+    ClientPrivateSidecarLaunch* clientPrivateSidecar = nullptr,
+    qnet::UdpControlLink* sharedJoinerControl = nullptr)
 {
     const std::string game = resolveGamePath(settings);
     const std::string dll = resolveDllPath(settings);
@@ -7630,10 +7924,114 @@ bool launchOnlineSynchronized(
     }
     info(con, "Getting the game ready...");
 
+    struct HostReceiveOwnershipGuard {
+        HostControlEndpoint* endpoint = nullptr;
+        void release() {
+            if (endpoint != nullptr) {
+                endpoint->leaveGameReceiveOwnership();
+                endpoint = nullptr;
+            }
+        }
+        ~HostReceiveOwnershipGuard() { release(); }
+    } hostReceiveGuard;
+    struct JoinerForwardGuard {
+        qnet::UdpControlLink* link = nullptr;
+        UdpSock forwardSocket;
+        uint64_t forwardedControlRx = 0;
+        uint64_t forwardedBadFrames = 0;
+        void release() {
+            if (link != nullptr) {
+                QLOG("[join.shared-ctrl] released forwardedControl=%llu "
+                     "badFrames=%llu",
+                     static_cast<unsigned long long>(forwardedControlRx),
+                     static_cast<unsigned long long>(forwardedBadFrames));
+                link->setExternalPump({});
+                link = nullptr;
+            }
+            forwardSocket.close();
+        }
+        ~JoinerForwardGuard() { release(); }
+    } joinerForwardGuard;
+
+    if (localHost && !retainRelayLease && liveListener != nullptr
+        && playerSocket == liveListener->socket.raw()) {
+        if (liveListener->enterGameReceiveOwnership(cfg.controlForwardPort)) {
+            hostReceiveGuard.endpoint = liveListener.get();
+        } else {
+            error = "Could not open the local control forwarding socket";
+            sendControlError(ctrl, error);
+            ctrl.closeGraceful();
+            return false;
+        }
+    } else if (!localHost && sharedJoinerControl != nullptr) {
+        if (!joinerForwardGuard.forwardSocket.openLoopback(0)) {
+            error = "Could not open the local control forwarding socket";
+            sendControlError(ctrl, error);
+            ctrl.closeGraceful();
+            return false;
+        }
+        cfg.controlForwardPort = joinerForwardGuard.forwardSocket.boundPort();
+        joinerForwardGuard.link = sharedJoinerControl;
+        UdpSock* fwd = &joinerForwardGuard.forwardSocket;
+        qnet::UdpControlLink* lnk = sharedJoinerControl;
+        uint64_t* fwdCount = &joinerForwardGuard.forwardedControlRx;
+        uint64_t* badCount = &joinerForwardGuard.forwardedBadFrames;
+        sharedJoinerControl->setExternalPump([fwd, lnk, fwdCount, badCount](int waitMs) {
+            uint8_t frame[qnet::kControlForwardHeaderBytes
+                          + qnet::kControlForwardMaxPayload];
+            Endpoint loopFrom{};
+            int drained = 0;
+            const auto drainOnce = [&]() {
+                for (;;) {
+                    const int n = fwd->recvFrom(frame, sizeof(frame), loopFrom);
+                    if (n <= 0) break;
+                    ++drained;
+                    uint32_t srcIpBE = 0;
+                    uint16_t srcPortBE = 0;
+                    const uint8_t* payload = nullptr;
+                    size_t payloadLen = 0;
+                    if (!qnet::decodeControlForwardDatagram(
+                            frame, static_cast<size_t>(n),
+                            srcIpBE, srcPortBE, payload, payloadLen)) {
+                        ++(*badCount);
+                        if (*badCount <= 4) {
+                            QLOG("[join.shared-ctrl] forwarded bad frame #%llu "
+                                 "bytes=%d",
+                                 static_cast<unsigned long long>(*badCount), n);
+                        }
+                        continue;
+                    }
+                    Endpoint peerFrom{};
+                    peerFrom.sa.sin_family = AF_INET;
+                    peerFrom.sa.sin_addr.s_addr = srcIpBE;
+                    peerFrom.sa.sin_port = srcPortBE;
+                    if (qnet::isControlDatagram(payload, payloadLen)) {
+                        ++(*fwdCount);
+                        if (*fwdCount <= 4) {
+                            QLOG("[join.shared-ctrl] forwarded rx #%llu "
+                                 "bytes=%zu from=%s",
+                                 static_cast<unsigned long long>(*fwdCount),
+                                 payloadLen, peerFrom.str().c_str());
+                        }
+                        (void)lnk->offerDatagram(payload, payloadLen, peerFrom);
+                    }
+                }
+            };
+            drainOnce();
+            if (drained == 0 && waitMs > 0) {
+                if (fwd->waitReadable(waitMs)) drainOnce();
+            }
+        });
+        QLOG("[join.shared-ctrl] armed forwarding via 127.0.0.1:%u",
+             static_cast<unsigned>(cfg.controlForwardPort));
+    }
+
     qclient::PreparedLaunch prepared = qclient::prepareInjected(
         game, dll, workingDirectory, "", cfg, playerSocket,
         hiddenDesktop, spectatorSocket);
     if (!prepared.ok) {
+        hostReceiveGuard.release();
+        joinerForwardGuard.release();
         error = "Local runtime preparation failed: " + prepared.error;
         sendControlError(ctrl, error);
         ctrl.closeGraceful();
@@ -7907,6 +8305,7 @@ bool launchOnlineSynchronized(
     } else {
         ctrl.closeGraceful();
     }
+    joinerForwardGuard.release();
     // release the claimed link before the live loop starts reading the listener: it holds one of the bounded slots
     if (liveListener != nullptr) {
         if (auto* acceptedPlayer =
@@ -8163,6 +8562,15 @@ HostAttempt hostNegotiate(Settings& s, qui::Console* con, ControlLink& ctrl,
     TcpConn::Received rx;
     std::string remoteErr;
     auto loopBack = [&](const std::string& why) {
+        if (const auto* udpLink = dynamic_cast<const qnet::UdpControlLink*>(&ctrl)) {
+            const qnet::UdpControlLink::Stats& st = udpLink->stats();
+            QLOG("[host-control] loopback peer=%s reason='%s' hellosRx=%u "
+                 "acksTx=%u ctrlRx=%u foreignRx=%u rejected=%u sendFailures=%u "
+                 "lastErr=%d",
+                 clientEp.str().c_str(), why.c_str(), st.hellosReceived,
+                 st.helloAcksSent, st.controlDatagrams, st.foreignDatagrams,
+                 st.rejected, st.sendFailures, udpLink->lastError());
+        }
         if (con) con->clear();
         info(con, why + " - waiting for a new opponent...");
         if (sendControlError(ctrl, why)) ctrl.closeGraceful(300);
@@ -8516,7 +8924,38 @@ HostAttempt hostNegotiate(Settings& s, qui::Console* con, ControlLink& ctrl,
         }
     }
 
-    int drained = udp.drain();
+    const bool sharedControlSocket =
+        relay == nullptr && liveListener != nullptr
+        && &udp == &liveListener->socket;
+    SharedUdpContext sharedUdp{};
+    struct SharedHostSinkGuard {
+        HostControlEndpoint* endpoint = nullptr;
+        ~SharedHostSinkGuard() {
+            if (endpoint != nullptr) {
+                endpoint->dataSink = {};
+                endpoint->punchPausedForRendezvous = false;
+            }
+        }
+    } sharedHostSinkGuard;
+    if (sharedControlSocket) {
+        liveListener->punchPausedForRendezvous = true;
+        sharedUdp.offerControl = [liveListener](const uint8_t* b, size_t l,
+                                                const Endpoint& f) {
+            liveListener->listener.offerDatagram(b, l, f);
+        };
+        liveListener->dataSink = [&sharedUdp](const uint8_t* b, size_t l,
+                                              const Endpoint& f) {
+            sharedUdp.push(b, l, f);
+        };
+        sharedHostSinkGuard.endpoint = liveListener.get();
+        QLOG("[shared-udp] host sharing control socket UDP %u for match "
+             "traffic (peer=%s)",
+             static_cast<unsigned>(udp.boundPort()),
+             clientEp.str().c_str());
+    }
+    SharedUdpContext* sharedPtr = sharedControlSocket ? &sharedUdp : nullptr;
+
+    int drained = drainSharedNonControl(udp, sharedPtr);
     if (drained) QLOG("[host] drained %d stale UDP datagrams before rendezvous", drained);
     if (!ctrl.sendMsg(MSG_NETPLAY_CONFIG, &np, sizeof(np)))
         return loopBack("send failed (config), err=" + std::to_string(ctrl.lastError()));
@@ -8579,7 +9018,9 @@ HostAttempt hostNegotiate(Settings& s, qui::Console* con, ControlLink& ctrl,
                                  proposal, udpError, &probeService,
                                  clientCandidates, clientCandidateCount)
         : hostUdpRendezvous(ctrl, ctx, udp, clientEp, np, lockedPeer,
-                            proposal, udpError, &probeService);
+                            proposal, udpError, &probeService,
+                            clientCandidates, clientCandidateCount, sharedPtr);
+    if (sharedPtr != nullptr) sharedPtr->logSummary("host");
     if (!rendezvousOk)
         return loopBack(udpError);
     QLOG("[host] UDP peer locked to %08X:%u route=%s; peer-local client "
@@ -8636,7 +9077,7 @@ HostAttempt hostNegotiate(Settings& s, qui::Console* con, ControlLink& ctrl,
                                                  : -1,
                     chosenDelay, chosenRollback,
                     finalHostTuning.maxDelay,
-                    finalHostTuning.maxRollback, settingsMessage);
+                    finalHostTuning.maxRollback, settingsMessage, sharedPtr);
             if (settingsResult != RecommendationScreenResult::Confirmed) {
                 if (settingsResult
                     == RecommendationScreenResult::CancelledLocally) {
@@ -8683,7 +9124,7 @@ HostAttempt hostNegotiate(Settings& s, qui::Console* con, ControlLink& ctrl,
             ctrl.closeGraceful();
             return loopBack("You left match settings");
         }
-        if (!svcPumpUdp(udp, probeService, udpError))
+        if (!svcPumpUdp(udp, probeService, udpError, sharedPtr))
             return loopBack(udpError);
         switch (pumpRecv(ctrl, ctx, MSG_CONFIRM_CONFIG, 1, rx,
                          &remoteErr)) {
@@ -8846,7 +9287,7 @@ HostAttempt hostNegotiate(Settings& s, qui::Console* con, ControlLink& ctrl,
         return HostAttempt::Launched;
     }
 
-    drained = udp.drain();
+    drained = drainSharedNonControl(udp, sharedPtr);
     if (drained) QLOG("[host] drained %d stale UDP datagrams before launch", drained);
 
     Settings s2 = s; s2.delay = delay; s2.rollback = rollback;
@@ -8971,11 +9412,6 @@ int runHost(Settings& s, qui::Console* con, int flagDelay = -1,
          relayOptions && relayOptions->enabled ? 1 : 0);
     if (!netInit()) return fail(con, "Netplay could not start", networkUnavailableMessage());
 
-    UdpSock udp;
-    if (!udp.open(0))
-        return fail(con, "Cannot host",
-                    "Could not open a UDP socket for match traffic.",
-                    udp.lastError());
     UdpSock spectatorUdp;
     SpectatorServing serving = prepareSpectatorEndpoint(s, spectatorUdp, con);
     const auto portMaps = std::make_shared<HostPortMaps>();
@@ -8984,6 +9420,11 @@ int runHost(Settings& s, qui::Console* con, int flagDelay = -1,
     bool spectatorPortMapReported = false;
 
     if (relayOptions && relayOptions->enabled) {
+        UdpSock udp;
+        if (!udp.open(0))
+            return fail(con, "Cannot host",
+                        "Could not open a UDP socket for match traffic.",
+                        udp.lastError());
         std::shared_ptr<HostControlEndpoint> control;
         if (serving.available) {
             control = std::make_shared<HostControlEndpoint>();
@@ -9080,7 +9521,6 @@ int runHost(Settings& s, qui::Console* con, int flagDelay = -1,
 
     qnet::portmap::PortMapper& hostControlPortMap = portMaps->control;
     startHostControlPortMapping(hostControlPortMap, s.port);
-    startMatchPortMapping(portMaps->match, udp.boundPort());
     control->adoptPortMaps(portMaps);
     bool hostControlPortMapReported = false;
 
@@ -9109,9 +9549,9 @@ int runHost(Settings& s, qui::Console* con, int flagDelay = -1,
         info(con, "Client connected from " + clientEp.str() + "; negotiating...");
         refreshSpectatorPortMapping(spectatorPortMap, serving);
         const HostAttempt attempt =
-            hostNegotiate(s, con, *link, clientEp, udp, spectatorUdp,
-                          serving, flagDelay, flagRollback, hiddenDesktop,
-                          nullptr, rendezvousOnly, control);
+            hostNegotiate(s, con, *link, clientEp, control->socket,
+                          spectatorUdp, serving, flagDelay, flagRollback,
+                          hiddenDesktop, nullptr, rendezvousOnly, control);
         switch (attempt) {
             case HostAttempt::Launched: return 0;
             case HostAttempt::Quit:     return 0;
@@ -9157,7 +9597,6 @@ int runAutomaticHost(Settings& s, qui::Console* con, int flagDelay = -1,
     const bool directListener = !forceRelay && controlAvailable;
     if (directListener) {
         startHostControlPortMapping(hostControlPortMap, s.port);
-        startMatchPortMapping(portMaps->match, udp.boundPort());
     }
     if (controlAvailable) control->adoptPortMaps(portMaps);
     if (!controlAvailable) {
@@ -9420,9 +9859,10 @@ int runAutomaticHost(Settings& s, qui::Console* con, int flagDelay = -1,
                  clientEp.str().c_str());
             refreshSpectatorPortMapping(spectatorPortMap, serving);
             const HostAttempt result = hostNegotiate(
-                s, con, *directLink, clientEp, udp, spectatorUdp, serving,
-                flagDelay, flagRollback, hiddenDesktop, nullptr,
-                rendezvousOnly, control, advertisedText);
+                s, con, *directLink, clientEp, control->socket,
+                spectatorUdp, serving, flagDelay, flagRollback,
+                hiddenDesktop, nullptr, rendezvousOnly, control,
+                advertisedText);
             if (result == HostAttempt::Launched
                 || result == HostAttempt::Quit)
                 return 0;
@@ -9552,11 +9992,14 @@ int runJoin(Settings& s, qui::Console* con, bool hiddenDesktop = false,
          relayOptions && relayOptions->enabled ? 1 : 0);
     if (!netInit()) return fail(con, "Netplay could not start", networkUnavailableMessage());
 
+    const bool directJoin = !(relayOptions && relayOptions->enabled);
     UdpSock udp;
-    if (!udp.open(0))
-        return fail(con, "Netplay could not start",
-                    "The caster could not open the network connection it "
-                    "needs to send game data.", udp.lastError());
+    if (!directJoin) {
+        if (!udp.open(0))
+            return fail(con, "Netplay could not start",
+                        "The caster could not open the network connection it "
+                        "needs to send game data.", udp.lastError());
+    }
 
     TcpConn ctrlConn;
     TcpControlLink relayCtrl(ctrlConn);
@@ -9643,6 +10086,26 @@ int runJoin(Settings& s, qui::Console* con, bool hiddenDesktop = false,
         info(con, "Connected. Negotiating...");
     }
     ControlLink& ctrl = *controlLink;
+    UdpSock& activeUdp = directJoin ? joinControl : udp;
+    SharedUdpContext sharedUdp{};
+    struct SharedJoinerSinkGuard {
+        qnet::UdpControlLink* link = nullptr;
+        ~SharedJoinerSinkGuard() {
+            if (link != nullptr) link->setForeignSink({});
+        }
+    } sharedJoinerSinkGuard;
+    if (directJoin) {
+        sharedUdp.offerControl = [&udpCtrl](const uint8_t* b, size_t l,
+                                            const Endpoint& f) {
+            (void)udpCtrl.offerDatagram(b, l, f);
+        };
+        udpCtrl.setForeignSink([&sharedUdp](const uint8_t* b, size_t l,
+                                            const Endpoint& f) {
+            sharedUdp.push(b, l, f);
+        });
+        sharedJoinerSinkGuard.link = &udpCtrl;
+    }
+    SharedUdpContext* sharedPtr = directJoin ? &sharedUdp : nullptr;
     const auto fail =
         [&ctrl](qui::Console* console, const std::string& title,
                 const std::string& detail, int wsaErr = 0,
@@ -9849,7 +10312,7 @@ int runJoin(Settings& s, qui::Console* con, bool hiddenDesktop = false,
     qgame::storeCanonicalPlayerNameForCodePage(
         myInit.name, s.nickname, CP_UTF8);
     myInit.nameCodePage = CP_UTF8;
-    myInit.isHost = 0; myInit.dataPort = udp.boundPort();
+    myInit.isHost = 0; myInit.dataPort = activeUdp.boundPort();
     myInit.roundsToWin = configuredRoundsToWin(s);
     myInit.compatibilityIdentity = localCompatibility;
     myInit.runtimeArtifacts = localRuntimeArtifacts;
@@ -10043,7 +10506,7 @@ int runJoin(Settings& s, qui::Console* con, bool hiddenDesktop = false,
         if (Endpoint::parse(s.joinIp, hostInit.dataPort, typedHost))
             hostAddrForReflection = typedHost.sa.sin_addr.s_addr;
         qnet::RouteCandidates mine = buildCandidateAdvertisement(
-            np.sessionId, udp.boundPort(), hostAddrForReflection);
+            np.sessionId, activeUdp.boundPort(), hostAddrForReflection);
         if (!ctrl.sendMsg(MSG_ROUTE_CANDIDATES, &mine, sizeof(mine)))
             return fail(con, "Couldn't connect",
                         "send failed (route candidates)", ctrl.lastError());
@@ -10057,7 +10520,7 @@ int runJoin(Settings& s, qui::Console* con, bool hiddenDesktop = false,
                            {np.playerCookieLow, np.playerCookieHigh},
                            qnetplay::wire::PeerRole::Client);
 
-    int drained = udp.drain();
+    int drained = drainSharedNonControl(activeUdp, sharedPtr);
     if (drained) QLOG("[join] drained %d stale UDP datagrams before rendezvous", drained);
 
     qnetplay::Endpoint lockedPeer;
@@ -10069,7 +10532,7 @@ int runJoin(Settings& s, qui::Console* con, bool hiddenDesktop = false,
     if (relayOptions && relayOptions->enabled) {
         info(con, "Setting up the game connection (direct punch + relay probes)...");
         rendezvousOk = clientRelayUdpRendezvous(
-            udp, relay, np, lockedPeer, routeKind, udpError, &probeService,
+            activeUdp, relay, np, lockedPeer, routeKind, udpError, &probeService,
             hostCandidates, hostRouteIds, hostCandidateCount,
             reflectedOwnPublicBE, &committedLabel, &committedRouteId);
     } else {
@@ -10077,12 +10540,17 @@ int runJoin(Settings& s, qui::Console* con, bool hiddenDesktop = false,
         if (!Endpoint::parse(s.joinIp, hostInit.dataPort, peer))
             return fail(con, "Couldn't connect",
                         "Host UDP endpoint is not a valid IPv4 address");
+        QLOG("[shared-udp] client sharing control socket localPort=%u "
+             "provenPeer=%s hostDataPort=%u",
+             static_cast<unsigned>(activeUdp.boundPort()),
+             udpCtrl.peer().str().c_str(),
+             static_cast<unsigned>(hostInit.dataPort));
         info(con, "Setting up the game connection...");
         // punching must outlive the race: a slow path can open after the race gave up on it
         qnet::autopunch::AutopunchSession joinPunch;
         if (hostCandidateCount > 0) {
-            qnet::CandidateEndpoint raceSet[qnet::kMaxRouteCandidates + 1];
-            uint8_t raceIds[qnet::kMaxRouteCandidates + 1];
+            qnet::CandidateEndpoint raceSet[qnet::kMaxRouteCandidates + 2];
+            uint8_t raceIds[qnet::kMaxRouteCandidates + 2];
             size_t raceCount = 0;
             // the typed endpoint enters first: selectRoute keeps the earliest candidate on a tie
             qnet::CandidateEndpoint typedCandidate{};
@@ -10104,39 +10572,68 @@ int runJoin(Settings& s, qui::Console* con, bool hiddenDesktop = false,
                 raceIds[raceCount] = 255;
                 ++raceCount;
             }
+            if (udpCtrl.havePeer()
+                && udpCtrl.peer().sa.sin_addr.s_addr != 0
+                && udpCtrl.peer().sa.sin_port != 0) {
+                qnet::CandidateEndpoint proven{};
+                proven.kind =
+                    qnet::isAdvertisablePrivateBE(
+                        udpCtrl.peer().sa.sin_addr.s_addr)
+                        ? qnet::CandidateKind::PrivateLan
+                        : qnet::CandidateKind::PublicObserved;
+                proven.ipv4BE = udpCtrl.peer().sa.sin_addr.s_addr;
+                proven.portBE = udpCtrl.peer().sa.sin_port;
+                bool provenAlreadyListed = false;
+                for (size_t i = 0; i < raceCount; ++i) {
+                    if (qnet::sameEndpoint(raceSet[i], proven)) {
+                        provenAlreadyListed = true;
+                        break;
+                    }
+                }
+                for (size_t i = 0; !provenAlreadyListed && i < hostCandidateCount; ++i) {
+                    if (qnet::sameEndpoint(hostCandidates[i], proven))
+                        provenAlreadyListed = true;
+                }
+                if (!provenAlreadyListed) {
+                    raceSet[raceCount] = proven;
+                    raceIds[raceCount] = 253;
+                    ++raceCount;
+                }
+            }
             for (size_t i = 0; i < hostCandidateCount; ++i) {
                 raceSet[raceCount] = hostCandidates[i];
                 raceIds[raceCount] = hostRouteIds[i];
                 ++raceCount;
             }
             RaceOutcome outcome;
-            if (raceDirectCandidates(udp, probeService, raceSet, raceIds,
+            if (raceDirectCandidates(activeUdp, probeService, raceSet, raceIds,
                                      raceCount, reflectedOwnPublicBE,
                                      typedCandidate.kind
                                              == qnet::CandidateKind::
                                                  PublicObserved
                                          ? typedCandidate.ipv4BE
                                          : 0,
-                                     outcome, udpError)) {
+                                     outcome, udpError, sharedPtr)) {
                 peer = outcome.winner;
                 committedLabel = outcome.label;
                 committedRouteId = outcome.routeId;
             } else {
                 AutopunchOutcome punched;
                 std::string punchError;
-                if (autopunchFallbackPass(udp, probeService, udp.boundPort(),
+                if (autopunchFallbackPass(activeUdp, probeService,
+                                          activeUdp.boundPort(),
                                           typedCandidate.ipv4BE,
                                           typedCandidate.portBE, joinPunch,
-                                          punched, punchError)
+                                          punched, punchError, sharedPtr)
                     && punched.discovered) {
                     qnet::CandidateEndpoint punchedSet[1] = { punched.candidate };
                     const uint8_t punchedIds[1] = { 254 };
                     RaceOutcome punchedOutcome;
-                    if (raceDirectCandidates(udp, probeService, punchedSet,
+                    if (raceDirectCandidates(activeUdp, probeService, punchedSet,
                                              punchedIds, 1,
                                              reflectedOwnPublicBE,
                                              punched.candidate.ipv4BE,
-                                             punchedOutcome, udpError)) {
+                                             punchedOutcome, udpError, sharedPtr)) {
                         peer = punchedOutcome.winner;
                         committedLabel = punchedOutcome.label;
                         committedRouteId = punchedOutcome.routeId;
@@ -10146,9 +10643,10 @@ int runJoin(Settings& s, qui::Console* con, bool hiddenDesktop = false,
             }
             probeService.clearTargets();
         }
-        rendezvousOk = clientUdpRendezvous(udp, peer, np, lockedPeer,
+        rendezvousOk = clientUdpRendezvous(activeUdp, peer, np, lockedPeer,
                                            udpError, &probeService,
-                                           committedLabel, &joinPunch);
+                                           committedLabel, &joinPunch, sharedPtr);
+        if (sharedPtr != nullptr) sharedPtr->logSummary("client");
     }
     ctx.lastHeardUs = nowUs();
     if (!rendezvousOk) {
@@ -10240,13 +10738,14 @@ int runJoin(Settings& s, qui::Console* con, bool hiddenDesktop = false,
             std::string settingsMessage;
             const RecommendationScreenResult settingsResult =
                 recommendationScreen(
-                    *con, ctrl, ctx, udp, probeService,
+                    *con, ctrl, ctx, activeUdp, probeService,
                     false, proposal.routeLabel,
                     recommendation, provisionalClient, np.hostTuning,
                     -1,
                     chosenDelay, chosenRollback,
                     provisionalClient.maxDelay,
-                    provisionalClient.maxRollback, settingsMessage);
+                    provisionalClient.maxRollback, settingsMessage,
+                    sharedPtr);
             if (settingsResult != RecommendationScreenResult::Confirmed) {
                 if (settingsResult
                     == RecommendationScreenResult::CancelledLocally) {
@@ -10299,7 +10798,7 @@ int runJoin(Settings& s, qui::Console* con, bool hiddenDesktop = false,
                 return fail(con, "Match setup cancelled",
                             "You left during match settings.", 0, {}, false);
             }
-            if (!svcPumpUdp(udp, probeService, udpError))
+            if (!svcPumpUdp(activeUdp, probeService, udpError, sharedPtr))
                 return fail(con, "Couldn't connect", udpError);
             // 1 ms control slice: the host is still measuring and a longer wait quantizes its probe answers
             switch (pumpRecv(ctrl, ctx, MSG_ROUTE_COMMIT, 1, rx,
@@ -10457,7 +10956,7 @@ int runJoin(Settings& s, qui::Console* con, bool hiddenDesktop = false,
         }
     }
 
-    drained = udp.drain();
+    drained = drainSharedNonControl(activeUdp, sharedPtr);
     if (drained) QLOG("[join] drained %d stale UDP datagrams before launch", drained);
 
     Settings s2 = s;
@@ -10505,11 +11004,12 @@ int runJoin(Settings& s, qui::Console* con, bool hiddenDesktop = false,
     }
     std::string launchError;
     if (!launchOnlineSynchronized(
-            s2, cfg, udp.raw(), INVALID_SOCKET, ctrl, ctx, np,
+            s2, cfg, activeUdp.raw(), INVALID_SOCKET, ctrl, ctx, np,
             confirmed.routeKind, false,
             relayOptions && relayOptions->enabled, con, hiddenDesktop,
             launchError, "", {}, nullptr, nullptr,
-            clientPrivateSidecar.enabled ? &clientPrivateSidecar : nullptr)) {
+            clientPrivateSidecar.enabled ? &clientPrivateSidecar : nullptr,
+            directJoin ? &udpCtrl : nullptr)) {
         return fail(con, "The game could not be started",launchError);
     }
     return 0;

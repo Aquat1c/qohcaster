@@ -15,7 +15,7 @@
 namespace qipc {
 
 constexpr uint32_t kIpcMagic   = 0x51494243;
-constexpr uint32_t kIpcVersion = 27;
+constexpr uint32_t kIpcVersion = 28;
 
 constexpr uint16_t kReplayAutoStart = 1u;
 constexpr uint16_t kReplayHoldFinal = 2u;
@@ -187,6 +187,7 @@ struct IpcConfig {
 
     qinput::CompiledModeControlsV1 modeControls;
     uint8_t spectatorJoinLatest;
+    uint16_t controlForwardPort;
 };
 
 inline const char* validateIpcCompatibilityIdentity(const IpcConfig& cfg) {

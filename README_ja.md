@@ -122,7 +122,7 @@ HUD に現在の遅延とロールバックが表示されます。どちらも�
 |---|---|---|
 | 入力したアドレスと、そこからつながる相手 | ホスト、参加、観戦 | 対戦と観戦の通信 |
 | `delthas.fr:14763` | ホールパンチの実行時 | 2台のマシンを引き合わせる公開パンチサービス。対戦の通信は流れません。`QOH99_PUNCH_RELAY_OVERRIDE` で変更できます。 |
-| `stun.l.google.com:19302`、`stun1.l.google.com:19302`、`stun.cloudflare.com:3478`、`stun.stunprotocol.org:3478` | 公開エンドポイント検出時 | 外部 IPv4 アドレスを調べる STUN フォールバック。 |
+| `stun.l.google.com:19302`、`stun1.l.google.com:19302`、`stun.cloudflare.com:3478`、`stun.nextcloud.com:3478` | 公開エンドポイント検出時 | 外部 IPv4 アドレスを調べる STUN フォールバック。 |
 | `https://api.ipify.org/`、次に `https://ipv4.icanhazip.com/` | キャスターの起動ごと | グローバルIPを検出して表示・コピーできるようにします。`QOH99_PUBLIC_IP_OVERRIDE` で変更できます。 |
 | 自分のルーターのみ: PCP / NAT-PMP（ポート 5351）、UPnP-IGD（SSDP `239.255.255.250:1900`、その後 HTTP） | ホスト中 | ホスト用ポートと観戦用ポートの開放 |
 

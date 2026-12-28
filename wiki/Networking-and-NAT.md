@@ -53,12 +53,13 @@ The direct control link is UDP because a stream connection cannot cross a NAT wi
 
 ### Sharing the socket
 
-The UDP link runs on the same socket that carries data, not on one of its own. A punched hole is a property of one 5-tuple, so a handshake on a second socket would prove nothing about the socket the match uses and would double the NAT mappings to open. When the handshake completes, the route it completed over is a route the game can use.
+The UDP link runs on the same socket that carries data, not on one of its own. A punched hole is a property of one 5-tuple, so a handshake on a second socket would prove nothing about the socket the match uses and would double the NAT mappings to open. When the handshake completes, the route it completed over is a route the game can use, and a single forwarded port on the host (router or VPN) carries both control and match traffic.
 
 Because the socket is shared, the link never assumes it owns every datagram:
 
 - Anything that is not a control datagram goes to the foreign sink (`setForeignSink`). Route probes, punch packets and game traffic are normal on this socket and must be handed back, not dropped.
 - A loop that reads the socket itself must offer what it reads with `offerDatagram` and must not treat an unrecognised datagram as garbage.
+- During direct `prepareInjected` and live gameplay, the game DLL owns `recvfrom` on the shared socket and forwards only `Q99N` control frames and punch probes/mappings back to the caster over a loopback-only `127.0.0.1` UDP socket (`IpcConfig::controlForwardPort`, framed with `Q9CF` magic in [ControlDatagramForward.h](../src/net/ControlDatagramForward.h)). Match packets stay in the game process with no proxy hop.
 - Classification is exact: every control datagram is a `packMsg` frame with magic `Q99N`. The link owns five types: `MSG_LINK_HELLO`, `MSG_LINK_HELLO_ACK`, `MSG_REL_DATA`, `MSG_REL_ACK`, `MSG_KEEPALIVE`. Any other type with the same magic belongs to a different conversation and is passed on. The player link uses a different magic and the punch protocol has no header at all.
 
 ### Establishment

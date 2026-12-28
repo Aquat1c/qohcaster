@@ -106,8 +106,8 @@ QNP_TEST(TrainingIpcRoleIsExplicitAndNarrow) {
     config.trainingEnabled = 2;
     QNP_CHECK(qipc::validateTrainingLaunch(config) != nullptr);
 
-    QNP_CHECK(qipc::kIpcVersion == 27);
-    QNP_CHECK(sizeof(qipc::IpcConfig) == 14965);
+    QNP_CHECK(qipc::kIpcVersion == 28);
+    QNP_CHECK(sizeof(qipc::IpcConfig) == 14967);
 }
 
 QNP_TEST(TrainingLiveE2EEnvironmentGateRequiresExactOne) {

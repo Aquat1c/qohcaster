@@ -156,7 +156,7 @@ std::string fetchViaStun() {
         { "stun.l.google.com", 19302 },
         { "stun1.l.google.com", 19302 },
         { "stun.cloudflare.com", 3478 },
-        { "stun.stunprotocol.org", 3478 },
+        { "stun.nextcloud.com", 3478 },
     };
 
     size_t sent = 0;

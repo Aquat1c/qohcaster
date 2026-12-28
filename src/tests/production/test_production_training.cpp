@@ -58,13 +58,16 @@ qipc::IpcConfig validTrainingLaunch() {
 }
 
 TEST(TrainingIpcV12RoleIsExplicitAndFailClosed) {
-    CHECK_EQ(qipc::kIpcVersion, 27u);
+    CHECK_EQ(qipc::kIpcVersion, 28u);
     CHECK_EQ(sizeof(qipc::IpcConfig::replayPresentationFlags), 2u);
     CHECK_EQ(offsetof(qipc::IpcConfig, modeControls)
                  + sizeof(qipc::IpcConfig::modeControls),
              offsetof(qipc::IpcConfig, spectatorJoinLatest));
     CHECK_EQ(offsetof(qipc::IpcConfig, spectatorJoinLatest)
                  + sizeof(qipc::IpcConfig::spectatorJoinLatest),
+             offsetof(qipc::IpcConfig, controlForwardPort));
+    CHECK_EQ(offsetof(qipc::IpcConfig, controlForwardPort)
+                 + sizeof(qipc::IpcConfig::controlForwardPort),
                sizeof(qipc::IpcConfig));
     CHECK_EQ(offsetof(qipc::IpcConfig, compatibilityIdentity)
                  + sizeof(qipc::IpcConfig::compatibilityIdentity),

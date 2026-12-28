@@ -3,6 +3,7 @@
 #endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <mswsock.h>
 #include <windows.h>
 #include "DPlayTransport.h"
 #include "../qoh99_game.h"
@@ -11,6 +12,7 @@
 #include "../spectator/SpectatorSession.h"
 #include "../spectator/SpectatorRelayAdapter.h"
 #include "../client/spectator/ResilientTopologyClientRuntime.h"
+#include "../net/ControlDatagramForward.h"
 #include "../net/MonotonicTime.h"
 #include "../net/PacingBudget.h"
 #include "../net/RollingWindowStats.h"
@@ -246,6 +248,12 @@ constexpr int kMaxDatagram = 8192;
 
 SOCKET   g_udp = INVALID_SOCKET;
 SOCKET   g_spectatorUdp = INVALID_SOCKET;
+SOCKET   g_controlForwardSock = INVALID_SOCKET;
+sockaddr_in g_controlForwardTarget{};
+uint64_t g_controlForwardCount = 0;
+uint64_t g_controlForwardQ99nCount = 0;
+uint64_t g_controlForwardPunchCount = 0;
+uint64_t g_controlForwardSendErrors = 0;
 sockaddr_in g_peer{};
 volatile LONG g_peerKnown = 0;
 transport_detail::SpectatorParentRouteTransitionGate
@@ -2244,6 +2252,100 @@ struct SocketDrainResult {
     bool saturated = false;
 };
 
+static void closeControlForwardSocket() {
+    if (g_controlForwardSock != INVALID_SOCKET) {
+        if (g_controlForwardCount > 0 || g_controlForwardSendErrors > 0) {
+            QLOG("[dplay.shared-ctrl] closed forwarded=%llu (q99n=%llu "
+                 "punch=%llu) sendErrors=%llu",
+                 static_cast<unsigned long long>(g_controlForwardCount),
+                 static_cast<unsigned long long>(g_controlForwardQ99nCount),
+                 static_cast<unsigned long long>(g_controlForwardPunchCount),
+                 static_cast<unsigned long long>(g_controlForwardSendErrors));
+        }
+        closesocket(g_controlForwardSock);
+        g_controlForwardSock = INVALID_SOCKET;
+    }
+    std::memset(&g_controlForwardTarget, 0, sizeof(g_controlForwardTarget));
+    g_controlForwardCount = 0;
+    g_controlForwardQ99nCount = 0;
+    g_controlForwardPunchCount = 0;
+    g_controlForwardSendErrors = 0;
+}
+
+static void initControlForwardSocket(uint16_t forwardPort) {
+    closeControlForwardSocket();
+    if (forwardPort == 0u) return;
+    SOCKET s = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (s == INVALID_SOCKET) {
+        QLOG("[dplay] control-forward socket() FAILED err=%d",
+             WSAGetLastError());
+        return;
+    }
+    u_long nonblock = 1;
+    (void)ioctlsocket(s, FIONBIO, &nonblock);
+    BOOL newBehavior = FALSE;
+    DWORD returned = 0;
+    (void)WSAIoctl(s, SIO_UDP_CONNRESET, &newBehavior, sizeof(newBehavior),
+                   nullptr, 0, &returned, nullptr, nullptr);
+    sockaddr_in bindAddr{};
+    bindAddr.sin_family = AF_INET;
+    bindAddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    bindAddr.sin_port = 0;
+    if (bind(s, reinterpret_cast<sockaddr*>(&bindAddr),
+             sizeof(bindAddr)) != 0) {
+        QLOG("[dplay] control-forward bind() FAILED err=%d",
+             WSAGetLastError());
+        closesocket(s);
+        return;
+    }
+    g_controlForwardSock = s;
+    g_controlForwardTarget.sin_family = AF_INET;
+    g_controlForwardTarget.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    g_controlForwardTarget.sin_port = htons(forwardPort);
+    QLOG("[dplay] control-forward armed -> 127.0.0.1:%u",
+         static_cast<unsigned>(forwardPort));
+}
+
+static void forwardControlDatagramToCaster(const sockaddr_in& from,
+                                           const uint8_t* bytes,
+                                           size_t length) {
+    if (g_controlForwardSock == INVALID_SOCKET) return;
+    uint8_t frame[qnet::kControlForwardHeaderBytes
+                  + qnet::kControlForwardMaxPayload];
+    const size_t total = qnet::encodeControlForwardDatagram(
+        from.sin_addr.s_addr, from.sin_port, bytes, length,
+        frame, sizeof(frame));
+    if (total == 0) return;
+    const bool isQ99n = qnet::isControlDatagram(bytes, length);
+    const int sent = ::sendto(
+        g_controlForwardSock,
+        reinterpret_cast<const char*>(frame),
+        static_cast<int>(total), 0,
+        reinterpret_cast<const sockaddr*>(&g_controlForwardTarget),
+        sizeof(g_controlForwardTarget));
+    if (sent == SOCKET_ERROR) {
+        ++g_controlForwardSendErrors;
+        if (g_controlForwardSendErrors <= 8
+            || (g_controlForwardSendErrors % 100u) == 0u) {
+            QLOG("[dplay.shared-ctrl] forward sendto FAILED #%llu err=%d "
+                 "from=%s bytes=%zu",
+                 static_cast<unsigned long long>(g_controlForwardSendErrors),
+                 WSAGetLastError(), epStr(from).c_str(), length);
+        }
+        return;
+    }
+    ++g_controlForwardCount;
+    if (isQ99n) ++g_controlForwardQ99nCount;
+    else ++g_controlForwardPunchCount;
+    if (g_controlForwardCount <= 8 || (g_controlForwardCount % 100u) == 0u) {
+        QLOG("[dplay.shared-ctrl] forwarded #%llu kind=%s bytes=%zu "
+             "from=%s -> 127.0.0.1:%u",
+             static_cast<unsigned long long>(g_controlForwardCount),
+             isQ99n ? "q99n" : "punch", length, epStr(from).c_str(),
+             static_cast<unsigned>(ntohs(g_controlForwardTarget.sin_port)));
+    }
+}
+
 static SocketDrainResult drainModernSocket(
     SOCKET socket,
     transport_detail::ModernSocketDomain domain,
@@ -2294,6 +2396,11 @@ static SocketDrainResult drainModernSocket(
         const size_t length = static_cast<size_t>(received);
         if (domain
             == transport_detail::ModernSocketDomain::Player) {
+            if (g_cfg.controlForwardPort != 0u
+                && qnet::isControlOrPunchDatagram(buffer.data(), length)) {
+                forwardControlDatagramToCaster(from, buffer.data(), length);
+                continue;
+            }
             handlePlayerDatagram(
                 from, buffer.data(), length, GetTickCount64());
         } else {
@@ -2836,6 +2943,14 @@ DWORD WINAPI pumpThread(LPVOID) {
         }
         if (n == 0) continue;
 
+        if (g_cfg.controlForwardPort != 0u
+            && qnet::isControlOrPunchDatagram(buf.data(),
+                                              static_cast<size_t>(n))) {
+            forwardControlDatagramToCaster(from, buf.data(),
+                                           static_cast<size_t>(n));
+            continue;
+        }
+
         if (n < static_cast<int>(sizeof(uint32_t))) {
             QLOG("[dplay] DROP undersized datagram size=%d from=%s",
                  n, epStr(from).c_str());
@@ -3114,6 +3229,7 @@ bool adoptSocket(const qipc::IpcConfig& cfg) {
     } else {
         QLOG("[dplay] peer NOT preset (host side; will learn from client hello)");
     }
+    initControlForwardSocket(cfg.controlForwardPort);
     return true;
 }
 
@@ -3354,6 +3470,7 @@ void stopDPlayTransport() {
         closesocket(g_spectatorUdp);
         g_spectatorUdp = INVALID_SOCKET;
     }
+    closeControlForwardSocket();
     bool workerStopped = true;
     if (g_pumpThread) {
         DWORD wait = WaitForSingleObject(g_pumpThread, 2000);

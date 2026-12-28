@@ -2,6 +2,7 @@
 
 #include "AutopunchSession.h"
 #include "SecureRandom.h"
+#include "../Log.h"
 
 #include <algorithm>
 #include <chrono>
@@ -32,6 +33,7 @@ void UdpControlLink::begin(UdpSock& socket, uint64_t nowMs) {
     _lastErr = 0;
     _failure.clear();
     _stats = Stats{};
+    _rejectLogCount = 0;
     _lastHelloMs = nowMs;
     _lastInboundMs = 0;
     _nonce = 0;
@@ -198,8 +200,24 @@ bool UdpControlLink::classify(const uint8_t* bytes, size_t length,
 
     switch (type) {
     case MSG_LINK_HELLO: {
-        if (!_isHost) { _stats.rejected++; return true; }
-        if (bodyLen != sizeof(LinkHello)) { _stats.rejected++; return true; }
+        if (!_isHost) {
+            _stats.rejected++;
+            if (_rejectLogCount < 8) {
+                ++_rejectLogCount;
+                QLOG("[ctrl-link] rejected HELLO from=%s reason=not-host state=%u",
+                     from.str().c_str(), static_cast<unsigned>(_state));
+            }
+            return true;
+        }
+        if (bodyLen != sizeof(LinkHello)) {
+            _stats.rejected++;
+            if (_rejectLogCount < 8) {
+                ++_rejectLogCount;
+                QLOG("[ctrl-link] rejected HELLO from=%s reason=bad-size state=%u",
+                     from.str().c_str(), static_cast<unsigned>(_state));
+            }
+            return true;
+        }
         LinkHello hello{};
         std::memcpy(&hello, body, sizeof(hello));
         _stats.hellosReceived++;
@@ -212,14 +230,34 @@ bool UdpControlLink::classify(const uint8_t* bytes, size_t length,
                 _stats.helloAcksSent++;
             } else {
                 _stats.rejected++;
+                if (_rejectLogCount < 8) {
+                    ++_rejectLogCount;
+                    QLOG("[ctrl-link] rejected HELLO from=%s reason=%s state=%u",
+                         from.str().c_str(),
+                         ownsNonce(hello.nonce) ? "target-limit" : "nonce-mismatch",
+                         static_cast<unsigned>(_state));
+                }
             }
             return true;
         }
         if (_peerExpected && !(from == _peer)) {
             _stats.rejected++;
+            if (_rejectLogCount < 8) {
+                ++_rejectLogCount;
+                QLOG("[ctrl-link] rejected HELLO from=%s reason=unexpected-peer state=%u",
+                     from.str().c_str(), static_cast<unsigned>(_state));
+            }
             return true;
         }
-        if (_state != State::Connecting) { _stats.rejected++; return true; }
+        if (_state != State::Connecting) {
+            _stats.rejected++;
+            if (_rejectLogCount < 8) {
+                ++_rejectLogCount;
+                QLOG("[ctrl-link] rejected HELLO from=%s reason=bad-state state=%u",
+                     from.str().c_str(), static_cast<unsigned>(_state));
+            }
+            return true;
+        }
 
         _peer = from;
         _havePeer = true;
@@ -231,24 +269,65 @@ bool UdpControlLink::classify(const uint8_t* bytes, size_t length,
         LinkHello ack{ kProtocolVersion, _nonce };
         sendRaw(MSG_LINK_HELLO_ACK, &ack, sizeof(ack));
         _stats.helloAcksSent++;
+        QLOG("[ctrl-link] host established peer=%s acksTx=%u",
+             _peer.str().c_str(), _stats.helloAcksSent);
         return true;
     }
 
     case MSG_LINK_HELLO_ACK: {
-        if (_isHost) { _stats.rejected++; return true; }
-        if (bodyLen != sizeof(LinkHello)) { _stats.rejected++; return true; }
+        if (_isHost) {
+            _stats.rejected++;
+            if (_rejectLogCount < 8) {
+                ++_rejectLogCount;
+                QLOG("[ctrl-link] rejected HELLO_ACK from=%s reason=is-host peer=%s targets=%zu",
+                     from.str().c_str(), _havePeer ? _peer.str().c_str() : "none",
+                     _helloTargetCount);
+            }
+            return true;
+        }
+        if (bodyLen != sizeof(LinkHello)) {
+            _stats.rejected++;
+            if (_rejectLogCount < 8) {
+                ++_rejectLogCount;
+                QLOG("[ctrl-link] rejected HELLO_ACK from=%s reason=bad-size peer=%s targets=%zu",
+                     from.str().c_str(), _havePeer ? _peer.str().c_str() : "none",
+                     _helloTargetCount);
+            }
+            return true;
+        }
         LinkHello ack{};
         std::memcpy(&ack, body, sizeof(ack));
         _stats.helloAcksReceived++;
 
-        if (ack.nonce != _nonce || _nonce == 0) { _stats.rejected++; return true; }
-        if (!greeted(from)) { _stats.rejected++; return true; }
+        if (ack.nonce != _nonce || _nonce == 0) {
+            _stats.rejected++;
+            if (_rejectLogCount < 8) {
+                ++_rejectLogCount;
+                QLOG("[ctrl-link] rejected HELLO_ACK from=%s reason=nonce-mismatch peer=%s targets=%zu",
+                     from.str().c_str(), _havePeer ? _peer.str().c_str() : "none",
+                     _helloTargetCount);
+            }
+            return true;
+        }
+        if (!greeted(from)) {
+            _stats.rejected++;
+            if (_rejectLogCount < 8) {
+                ++_rejectLogCount;
+                QLOG("[ctrl-link] rejected HELLO_ACK from=%s reason=ungreeted-source peer=%s targets=%zu",
+                     from.str().c_str(), _havePeer ? _peer.str().c_str() : "none",
+                     _helloTargetCount);
+            }
+            return true;
+        }
         if (_state != State::Connecting) return true;
 
         _peer = from;
         _havePeer = true;
         initReliable(nowMs);
         _state = State::Established;
+        QLOG("[ctrl-link] client established peer=%s hellosTx=%u acksRx=%u rejected=%u",
+             _peer.str().c_str(), _stats.hellosSent, _stats.helloAcksReceived,
+             _stats.rejected);
         return true;
     }
 
@@ -258,7 +337,16 @@ bool UdpControlLink::classify(const uint8_t* bytes, size_t length,
 
     if (_state != State::Established || !_havePeer) { _stats.rejected++; return true; }
     if (!(from == _peer)) {
-        if (!greeted(from)) { _stats.rejected++; return true; }
+        if (!greeted(from)) {
+            _stats.rejected++;
+            if (_rejectLogCount < 8) {
+                ++_rejectLogCount;
+                QLOG("[ctrl-link] rejected control type=%u from=%s peer=%s",
+                     static_cast<unsigned>(type), from.str().c_str(),
+                     _peer.str().c_str());
+            }
+            return true;
+        }
         // only the host follows: if both ends chase the last source they can swap paths forever
         if (_isHost) _peer = from;
     }
@@ -370,7 +458,8 @@ bool dialControlLink(UdpSock& socket, const Endpoint& advertised,
                      const Endpoint* punchRelay, int budgetMs,
                      UdpControlLink& link,
                      const std::function<bool(const ControlDialStatus&)>& onTick,
-                     std::string& error) {
+                     std::string& error,
+                     ControlDialStatus* finalStatus) {
     autopunch::AutopunchSession punch;
     if (punchRelay != nullptr) {
         punch.configure(socket.boundPort(), *punchRelay);
@@ -394,6 +483,32 @@ bool dialControlLink(UdpSock& socket, const Endpoint& advertised,
                                                       length);
     };
 
+    const auto buildStatus = [&](uint64_t elapsedMs) -> ControlDialStatus {
+        ControlDialStatus status{};
+        status.elapsedMs = elapsedMs;
+        status.punchAvailable = punch.configured();
+        status.peerMappingKnown = punch.havePeerMapping();
+        status.mappingsReceived = punch.stats().mappingsReceived;
+        status.mappingsRejected = punch.stats().mappingsRejected;
+        status.mappingTargetMismatches =
+            punch.stats().mappingTargetMismatches;
+        status.mappingExternalPortAliases =
+            punch.stats().mappingExternalPortAliases;
+        status.mappingSameIpAlternates =
+            punch.stats().mappingSameIpAlternates;
+        status.lastMappingInternalPort =
+            punch.stats().lastMappingInternalPort;
+        status.lastMappingNatPort = punch.stats().lastMappingNatPort;
+        status.lastMappingIpv4NetworkOrder =
+            punch.stats().lastMappingIpv4NetworkOrder;
+        status.punchesSent = punch.stats().punchesSent;
+        status.sweepPunchesSent = punch.stats().sweepPunchesSent;
+        status.punchesReceived = punch.stats().punchesReceived;
+        status.shiftedPortProbesLearned =
+            punch.stats().shiftedPortProbesLearned;
+        return status;
+    };
+
     Endpoint lastAddedMapping{};
     bool haveAddedMapping = false;
     uint64_t lastTickMs = startMs;
@@ -412,11 +527,15 @@ bool dialControlLink(UdpSock& socket, const Endpoint& advertised,
 
         link.poll(5);
         if (link.established()) {
+            if (finalStatus != nullptr)
+                *finalStatus = buildStatus(nowUs() / 1000ull - startMs);
             error.clear();
             detachPunch();
             return true;
         }
         if (link.state() == UdpControlLink::State::Closed) {
+            if (finalStatus != nullptr)
+                *finalStatus = buildStatus(nowUs() / 1000ull - startMs);
             error = link.failureText().empty() ? "the control link closed"
                                                : link.failureText();
             detachPunch();
@@ -428,24 +547,9 @@ bool dialControlLink(UdpSock& socket, const Endpoint& advertised,
 
         if (onTick && nowMs - lastTickMs >= 100) {
             lastTickMs = nowMs;
-            ControlDialStatus status{};
-            status.elapsedMs = elapsedMs;
-            status.punchAvailable = punch.configured();
-            status.peerMappingKnown = punch.havePeerMapping();
-            status.mappingsReceived = punch.stats().mappingsReceived;
-            status.mappingsRejected = punch.stats().mappingsRejected;
-            status.mappingTargetMismatches =
-                punch.stats().mappingTargetMismatches;
-            status.mappingExternalPortAliases =
-                punch.stats().mappingExternalPortAliases;
-            status.mappingSameIpAlternates =
-                punch.stats().mappingSameIpAlternates;
-            status.lastMappingInternalPort =
-                punch.stats().lastMappingInternalPort;
-            status.lastMappingNatPort = punch.stats().lastMappingNatPort;
-            status.lastMappingIpv4NetworkOrder =
-                punch.stats().lastMappingIpv4NetworkOrder;
-            if (!onTick(status)) {
+            if (!onTick(buildStatus(elapsedMs))) {
+                if (finalStatus != nullptr)
+                    *finalStatus = buildStatus(nowUs() / 1000ull - startMs);
                 error = "Cancelled";
                 link.close();
                 detachPunch();
@@ -454,6 +558,8 @@ bool dialControlLink(UdpSock& socket, const Endpoint& advertised,
         }
     }
 
+    if (finalStatus != nullptr)
+        *finalStatus = buildStatus(nowUs() / 1000ull - startMs);
     error = punch.stats().ownMappingsRejected > 0
             && !punch.havePeerMapping()
         ? "The host did not answer. This looks like your own internet address: "
@@ -478,12 +584,19 @@ void UdpControlListener::openInjected(UdpSock& socket, InjectedPump pump) {
     _injectedPump = std::move(pump);
 }
 
+void UdpControlListener::setInjectedPump(InjectedPump pump,
+                                         InjectedWait wait) {
+    _injectedPump = std::move(pump);
+    _injectedWait = std::move(wait);
+}
+
 void UdpControlListener::close() {
     for (Slot& slot : _links)
         if (slot.link) slot.link->close();
     _links.clear();
     _udp = nullptr;
     _injectedPump = {};
+    _injectedWait = {};
     _rejectedForCapacity = 0;
     _datagramsReceived = 0;
     _helloDatagramsReceived = 0;
@@ -582,7 +695,8 @@ void UdpControlListener::pump(int waitMs) {
 
     if (waitMs > 0) {
         if (_injectedPump) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(waitMs));
+            if (_injectedWait) _injectedWait(waitMs);
+            else std::this_thread::sleep_for(std::chrono::milliseconds(waitMs));
         } else {
             _udp->waitReadable(waitMs);
         }

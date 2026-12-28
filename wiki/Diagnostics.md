@@ -48,7 +48,7 @@ Records go into a ring of 1024 slots of 2048 bytes. A producer never holds the l
 
 ### When records reach disk
 
-Every caster launch writes its logs. The caster raises the session's issue latch as soon as its log is open, and the game, the wrapper and the helper processes of that session follow it.
+Every caster launch writes its logs. The caster raises the session's issue latch as soon as its log is open, and the game, the wrapper and the helper processes of that session follow it. The caster log banner and preamble carry the caster version (`kCasterVersion`), and UDP control handshake rejections (`[ctrl-link]`), dial punch counters (`[control-dial]`), host loopback and punch stats (`[host-control]`), and busy UDP port bind owners (`[udp] bind UDP ... owner=...`) are always logged.
 
 `QOH99_LOG` changes this:
 

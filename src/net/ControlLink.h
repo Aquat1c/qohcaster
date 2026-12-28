@@ -210,6 +210,7 @@ private:
     int _lastErr = 0;
     std::string _failure;
     Stats _stats{};
+    uint32_t _rejectLogCount = 0;
 };
 
 inline constexpr size_t kLinkMaxPeers = 5;
@@ -219,6 +220,7 @@ public:
     using ForeignSink = UdpControlLink::ForeignSink;
     using InjectedPump =
         std::function<void(UdpControlListener& listener)>;
+    using InjectedWait = std::function<void(int waitMs)>;
 
     UdpControlListener() = default;
     ~UdpControlListener() { close(); }
@@ -227,6 +229,7 @@ public:
 
     void open(UdpSock& socket);
     void openInjected(UdpSock& socket, InjectedPump pump);
+    void setInjectedPump(InjectedPump pump, InjectedWait wait = {});
     void close();
     bool isOpen() const { return _udp != nullptr; }
 
@@ -265,6 +268,7 @@ private:
     std::vector<Slot> _links;
     ForeignSink _foreign;
     InjectedPump _injectedPump;
+    InjectedWait _injectedWait;
     std::function<void()> _tick;
     uint32_t _rejectedForCapacity = 0;
     uint64_t _datagramsReceived = 0;
@@ -285,13 +289,18 @@ struct ControlDialStatus {
     uint16_t lastMappingInternalPort = 0;
     uint16_t lastMappingNatPort = 0;
     uint32_t lastMappingIpv4NetworkOrder = 0;
+    uint32_t punchesSent = 0;
+    uint32_t sweepPunchesSent = 0;
+    uint32_t punchesReceived = 0;
+    uint32_t shiftedPortProbesLearned = 0;
 };
 
 bool dialControlLink(UdpSock& socket, const Endpoint& advertised,
                      const Endpoint* punchRelay, int budgetMs,
                      UdpControlLink& link,
                      const std::function<bool(const ControlDialStatus&)>& onTick,
-                     std::string& error);
+                     std::string& error,
+                     ControlDialStatus* finalStatus = nullptr);
 
 static_assert(MSG_LINK_HELLO == 35 && MSG_LINK_HELLO_ACK == 36,
               "control-link establishment types moved");

@@ -1,5 +1,6 @@
 #include "TestHarness.h"
 
+#include "net/ControlDatagramForward.h"
 #include "net/ControlLink.h"
 #include "net/Protocol.h"
 #include "net/Sockets.h"
@@ -1467,4 +1468,149 @@ QNP_TEST(ControlListenerDoesNotServeADialerThatWentSilentFirst) {
     ControlLink::Received rx;
     served->recvMsgEx(rx, 20);
     QNP_CHECK(ticks > before);
+}
+
+QNP_TEST(ControlForwardFramingClassifiesAndRoundtrips) {
+    const uint8_t q99n[8] = { 'Q', '9', '9', 'N', 1, 2, 3, 4 };
+    const uint8_t punch[1] = { 0x00 };
+    const uint8_t punchBad[1] = { 0x01 };
+    const uint8_t mapping[8] = { 127, 0, 0, 1, 0x2A, 0x30, 0x00, 0x00 };
+    uint8_t qnp[24] = {};
+    qnp[0] = 'Q';
+    qnp[1] = 'N';
+    qnp[2] = 'P';
+
+    QNP_CHECK(qnet::isControlDatagram(q99n, sizeof(q99n)));
+    QNP_CHECK(qnet::isControlOrPunchDatagram(q99n, sizeof(q99n)));
+    QNP_CHECK(!qnet::isControlDatagram(punch, sizeof(punch)));
+    QNP_CHECK(qnet::isControlOrPunchDatagram(punch, sizeof(punch)));
+    QNP_CHECK(!qnet::isControlOrPunchDatagram(punchBad, sizeof(punchBad)));
+    QNP_CHECK(!qnet::isControlDatagram(mapping, sizeof(mapping)));
+    QNP_CHECK(qnet::isControlOrPunchDatagram(mapping, sizeof(mapping)));
+    QNP_CHECK(!qnet::isControlOrPunchDatagram(qnp, sizeof(qnp)));
+
+    Endpoint src{};
+    QNP_REQUIRE(loopback(12345, src));
+    uint8_t frame[qnet::kControlForwardHeaderBytes
+                  + qnet::kControlForwardMaxPayload] = {};
+    const size_t total = qnet::encodeControlForwardDatagram(
+        src.sa.sin_addr.s_addr, src.sa.sin_port, q99n, sizeof(q99n),
+        frame, sizeof(frame));
+    QNP_REQUIRE(total == qnet::kControlForwardHeaderBytes + sizeof(q99n));
+
+    uint32_t outIpBE = 0;
+    uint16_t outPortBE = 0;
+    const uint8_t* outPayload = nullptr;
+    size_t outLen = 0;
+    QNP_REQUIRE(qnet::decodeControlForwardDatagram(
+        frame, total, outIpBE, outPortBE, outPayload, outLen));
+    QNP_CHECK(outIpBE == src.sa.sin_addr.s_addr);
+    QNP_CHECK(outPortBE == src.sa.sin_port);
+    QNP_REQUIRE(outLen == sizeof(q99n));
+    QNP_CHECK(std::memcmp(outPayload, q99n, sizeof(q99n)) == 0);
+
+    frame[0] ^= 0xFF;
+    QNP_CHECK(!qnet::decodeControlForwardDatagram(
+        frame, total, outIpBE, outPortBE, outPayload, outLen));
+}
+
+QNP_TEST(ControlListenerLiveInjectedPumpHandoffPreservesLink) {
+    NetInit net;
+    UdpSock hostSocket, clientSocket, forwardSocket;
+    QNP_REQUIRE(hostSocket.open(0));
+    QNP_REQUIRE(clientSocket.open(0));
+    QNP_REQUIRE(forwardSocket.openLoopback(0));
+    Endpoint hostEp{}, fwdEp{};
+    QNP_REQUIRE(loopback(hostSocket.boundPort(), hostEp));
+    QNP_REQUIRE(loopback(forwardSocket.boundPort(), fwdEp));
+
+    qnet::UdpControlListener listener;
+    listener.open(hostSocket);
+    UdpControlLink client;
+    client.startClient(clientSocket, hostEp, qnet::nowUs() / 1000ull);
+    const uint64_t connectDeadline = qnet::nowUs() + 3000000ull;
+    while (qnet::nowUs() < connectDeadline && !client.established()) {
+        listener.pump(1);
+        ControlLink::Received rx;
+        client.recvMsgEx(rx, 1);
+    }
+    QNP_REQUIRE(client.established());
+    UdpControlLink* served = listener.acceptOne();
+    QNP_REQUIRE(served != nullptr);
+
+    listener.setInjectedPump(
+        [&forwardSocket](qnet::UdpControlListener& injected) {
+            uint8_t frame[qnet::kControlForwardHeaderBytes
+                          + qnet::kControlForwardMaxPayload];
+            Endpoint loopFrom{};
+            for (;;) {
+                const int n = forwardSocket.recvFrom(
+                    frame, sizeof(frame), loopFrom);
+                if (n <= 0) break;
+                uint32_t ipBE = 0;
+                uint16_t portBE = 0;
+                const uint8_t* payload = nullptr;
+                size_t len = 0;
+                if (!qnet::decodeControlForwardDatagram(
+                        frame, static_cast<size_t>(n), ipBE, portBE, payload,
+                        len)) {
+                    continue;
+                }
+                Endpoint peerFrom{};
+                peerFrom.sa.sin_family = AF_INET;
+                peerFrom.sa.sin_addr.s_addr = ipBE;
+                peerFrom.sa.sin_port = portBE;
+                injected.offerDatagram(payload, len, peerFrom);
+            }
+        },
+        [&forwardSocket](int waitMs) {
+            (void)forwardSocket.waitReadable(waitMs);
+        });
+
+    const qnet::VersionConfig ver{ qnet::kProtocolVersion };
+    QNP_REQUIRE(client.sendMsg(qnet::MSG_VERSION_CONFIG, &ver, sizeof(ver)));
+
+    uint8_t raw[qnet::kControlForwardMaxPayload];
+    Endpoint from{};
+    bool forwarded = false;
+    const uint64_t fwdDeadline = qnet::nowUs() + 2000000ull;
+    while (qnet::nowUs() < fwdDeadline && !forwarded) {
+        const int n = hostSocket.recvFrom(raw, sizeof(raw), from);
+        if (n > 0) {
+            uint8_t frame[qnet::kControlForwardHeaderBytes
+                          + qnet::kControlForwardMaxPayload];
+            const size_t total = qnet::encodeControlForwardDatagram(
+                from.sa.sin_addr.s_addr, from.sa.sin_port, raw,
+                static_cast<size_t>(n), frame, sizeof(frame));
+            QNP_REQUIRE(total > 0);
+            UdpSock sender;
+            QNP_REQUIRE(sender.openLoopback(0));
+            QNP_REQUIRE(sender.sendTo(fwdEp, frame, total));
+            forwarded = true;
+        } else {
+            hostSocket.waitReadable(5);
+        }
+    }
+    QNP_REQUIRE(forwarded);
+
+    ControlLink::Received rx;
+    QNP_REQUIRE(served->recvMsgEx(rx, 1000) == ControlLink::Rs::Msg);
+    QNP_CHECK(rx.type == qnet::MSG_VERSION_CONFIG);
+    listener.setInjectedPump({});
+}
+
+QNP_TEST(DescribeUdpPortOwnerReportsCurrentProcess) {
+    NetInit net;
+    UdpSock sock;
+    QNP_REQUIRE(sock.open(0));
+    const uint16_t port = sock.boundPort();
+    QNP_REQUIRE(port != 0);
+
+    const std::string owner = qnet::describeUdpPortOwner(port);
+    const std::string pidText = std::to_string(GetCurrentProcessId());
+    QNP_CHECK(!owner.empty());
+    QNP_CHECK(owner.find(pidText) != std::string::npos);
+
+    UdpSock conflict;
+    QNP_CHECK(!conflict.open(port));
 }
