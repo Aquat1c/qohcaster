@@ -50,6 +50,12 @@ int wmain(int argc, wchar_t** argv) {
         }
         log.openUtf8((root / "child.log").u8string());
         QLOG("CHILD_CONTEXT");
+        if (mode == L"killed") {
+            log.issue();
+            QLOG("BEFORE_KILL");
+            log.flushNow(5000);
+            TerminateProcess(GetCurrentProcess(), 95);
+        }
         if (mode == L"crash") {
             qcrash::installW(root.wstring(), "logging-test");
             QLOG("BEFORE_CRASH");
@@ -106,6 +112,36 @@ int wmain(int argc, wchar_t** argv) {
     log.close();
     CHECK(contents(root / "full.log").find("FULL_DIAGNOSTICS") != std::string::npos);
     SetEnvironmentVariableA("QOH99_LOG", nullptr);
+    CHECK(!qoh99::Log::quietRequested());
+
+    for (const char* value : {"0", "off", "FALSE"}) {
+        SetEnvironmentVariableA("QOH99_LOG", value);
+        CHECK(qoh99::Log::quietRequested() && !qoh99::Log::fullLoggingRequested());
+    }
+    SetEnvironmentVariableA("QOH99_LOG", "1");
+    CHECK(!qoh99::Log::quietRequested());
+    SetEnvironmentVariableA("QOH99_LOG", nullptr);
+
+    const fs::path always = root / "always";
+    fs::create_directories(always);
+    HANDLE alwaysReady = CreateEventW(nullptr, TRUE, FALSE, L"Local\\qoh99-log-ready-always");
+    log.openUtf8((always / "parent.log").u8string());
+    log.issue();
+    QLOG("PARENT_FIRST_LINE");
+    for (const wchar_t* mode : {L"shared", L"wrapper-quiet"}) {
+        PROCESS_INFORMATION follower = start(mode, always);
+        CHECK(finish(follower) == 0);
+    }
+    log.close(); CloseHandle(alwaysReady);
+    CHECK(contents(always / "parent.log").find("PARENT_FIRST_LINE") != std::string::npos);
+    CHECK(contents(always / "child.log").find("CHILD_CONTEXT") != std::string::npos);
+    CHECK(contents(always / "ddraw_wrapper.log").find("WRAPPER_CONTEXT") != std::string::npos);
+
+    const fs::path killedDir = root / "killed";
+    fs::create_directories(killedDir);
+    PROCESS_INFORMATION killed = start(L"killed", killedDir);
+    CHECK(finish(killed) == 95);
+    CHECK(contents(killedDir / "child.log").find("BEFORE_KILL") != std::string::npos);
 
     HANDLE ready = CreateEventW(nullptr, TRUE, FALSE,
         (L"Local\\qoh99-log-ready-" + root.filename().wstring()).c_str());

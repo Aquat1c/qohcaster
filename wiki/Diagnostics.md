@@ -48,11 +48,25 @@ Records go into a ring of 1024 slots of 2048 bytes. A producer never holds the l
 
 ### When records reach disk
 
-A quiet session writes nothing. It keeps only recent context in memory. Records are persisted when one of these holds:
+Every caster launch writes its logs. The caster raises the session's issue latch as soon as its log is open, and the game, the wrapper and the helper processes of that session follow it.
+
+`QOH99_LOG` changes this:
+
+| `QOH99_LOG` | Result |
+| --- | --- |
+| unset | The whole session is written. |
+| `0`, `off`, `false` | Quiet: only recent context is kept, in memory, until an issue is raised. A quiet session without an issue leaves no file. |
+| `1`, `on`, `true` | Written from the first record in every process, including the DLL's early log and a game started without the caster. |
+
+In a log that is still quiet, records start reaching the disk when one of these holds:
 
 - `issue()` was called in any module or process that uses the same session directory.
 - The log was opened as continuous.
-- The environment variable `QOH99_LOG` is `1`, `on` or `true`.
+- `QOH99_LOG` is `1`, `on` or `true`.
+
+A caster window that is closed, or a process that is killed, keeps what was written up to that moment. In a quiet session the in-memory records are lost.
+
+An online match writes about 6 KB a second on a player's machine, almost all of it in `dll.log`. A match that rolls back on nearly every frame writes about three times as much, because each rollback has its own line. The session archive is about an eighth of the size.
 
 The issue latch is a named manual-reset event, `Local\QOH99Diagnostics_<hash of the session directory>`. Every module and process that logs into that directory opens the same event, so an issue raised in the game also turns on persistence in the caster and the reverse. The caster keeps the event alive across child launches. There is no marker file.
 

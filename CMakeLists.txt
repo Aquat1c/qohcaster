@@ -824,6 +824,12 @@ if(WIN32)
                 "${CMAKE_CURRENT_SOURCE_DIR}/src/relay/tests/relay_live_smoke.py"
                 "$<TARGET_FILE:qoh99caster>")
         set_tests_properties(qoh99_relay_live_smoke PROPERTIES TIMEOUT 30)
+        add_test(
+            NAME qoh99_session_logging
+            COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/client/tests/test_session_logging.py"
+                "$<TARGET_FILE:qoh99caster>")
+        set_tests_properties(qoh99_session_logging PROPERTIES TIMEOUT 60)
         set(QOH99_AUTO_ROUTE_GAME_EXE "" CACHE FILEPATH
             "Explicit full-install qoh99.exe for qoh99_auto_route_smoke")
         add_test(

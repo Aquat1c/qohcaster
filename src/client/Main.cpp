@@ -550,6 +550,7 @@ void initSessionLog() {
     g_sessionLogWriterLease = qclient::acquireSessionLogWriterLease(
         g_sessionDir);
     qoh99::Log::get().openUtf8(g_sessionDir + "\\client.log");
+    if (!qoh99::Log::quietRequested()) qoh99::Log::get().issue();
     qcrash::install(g_sessionDir, "caster");
     QLOG("qoh99caster client log  built " __DATE__ " " __TIME__ "  session=%s", g_sessionDir.c_str());
     if (g_sessionLogWriterLease.markerPath.empty()) {
@@ -17915,8 +17916,6 @@ int main(int argc, char** argv) {
             retireRetainedSpectatorService();
             qoh99::Log::get().close();
             qclient::releaseSessionLogWriterLease(g_sessionLogWriterLease);
-            // Quiet sessions have no diagnostics to archive. This succeeds
-            // only for an empty directory, never one with evidence or leases.
             if (RemoveDirectoryW(qplat::widen(g_sessionDir).c_str())) return;
             const qclient::SessionLogArchiveResult archive =
                 qclient::archiveClosedSessionLogDirectory(g_sessionDir);

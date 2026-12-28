@@ -254,7 +254,7 @@ When each side first knows who the other is, the caster flashes its taskbar butt
 
 ## Logs and session archive
 
-Each non-test run gets `logs/session_<timestamp>_p<pid>/` under the state root. The first block in the log is the compatibility preamble (see [Platform](Platform.md)). The session folder path is shared with the DLL through IPC and transfers exactly or not at all.
+Each non-test run gets `logs/session_<timestamp>_p<pid>/` under the state root. The first block in the log is the compatibility preamble (see [Platform](Platform.md)). The session folder path is shared with the DLL through IPC and transfers exactly or not at all. The logs are written on every launch; `QOH99_LOG=0` keeps them in memory until something goes wrong (see [Diagnostics](Diagnostics.md#when-records-reach-disk)).
 
 A session stays a normal folder while any writer is alive.
 
@@ -264,7 +264,7 @@ A session stays a normal folder while any writer is alive.
 - The archive is verified before anything is deleted: every file present, the right length, and decompressing to the source bytes. Any failure leaves the folder as it was, drops the partial archive and writes a breadcrumb.
 - Directory walks fail closed on unreadable directories and never follow reparse points.
 - On start, a later caster compacts only abandoned folders that carry a marker from this implementation. Folders without a marker are left alone.
-- An empty session folder is removed instead of archived.
+- An empty session folder, which a quiet session leaves, is removed instead of archived.
 
 Retention deletes `session_*` folders and archives older than the retention window (two days by default). Only names starting with `session_` are considered. A folder with a live writer or of unknown age is kept. Age is the newest write time among the folder and its children. A window of zero turns retention off. Retention runs after recovery and before this session's own folder exists.
 

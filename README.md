@@ -407,7 +407,7 @@ Files written beside the caster or game:
 | `System\QOHcnf.key` | The game's own configuration |
 | `palettes\` | Custom palette files |
 | `replays\` | Recorded matches, unless changed |
-| `logs\session_*` or `logs\session_*.zip` | Diagnostics for failed runs, zipped once archived |
+| `logs\session_*` or `logs\session_*.zip` | Diagnostic logs of each run, zipped on exit and kept for two days |
 
 Close the game before changing `QOHcnf.key` or `FCommand.txt`. A backup of the previous working file is kept when either is saved.
 
@@ -495,7 +495,7 @@ Keep the packaged `SDL3.dll` beside `qoh99caster.exe` and reopen Controls. Selec
 
 ### Crashes, unusual game behaviour or netplay lag
 
-Normal sessions write no diagnostic logs. Recent context stays in a bounded memory buffer; crashes, desyncs and reported runtime failures save it along with later diagnostics. For a full support capture, set `QOH99_LOG=1` before launching the caster. `QOH99_WRAPPER_LOG=2` adds verbose renderer diagnostics. A hard kill or power loss may leave no text log.
+Every run writes diagnostic logs to its own `logs\session_*` folder in the background. The folder becomes a `.zip` when the caster closes, or on the next start if the window was closed or killed. Logs older than two days are deleted when the caster starts. To log only crashes, desyncs and reported failures, set `QOH99_LOG=0` before launching the caster. `QOH99_WRAPPER_LOG=2` adds verbose renderer diagnostics.
 
 Do not mix files from different releases. Keep the whole `logs\session_*` folder or `session_*.zip` from the failed run, including `dll.log` and any crash dump, and collect the same attempt's log from the other peer when online.
 

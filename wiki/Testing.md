@@ -49,6 +49,7 @@ Registered only on Windows and only when CMake finds a Python 3 interpreter.
 | `qoh99_local_autopunch_semantics` | Hole-punch relay semantics on one machine. |
 | `qoh99_live_e2e_lifecycle` | The live harness's own lifecycle logic. No game is started. |
 | `qoh99_relay_live_smoke` | Starts `qoh99caster relay` and talks to it. |
+| `qoh99_session_logging` | Starts the caster and checks its session files: written by default, absent with `QOH99_LOG=0`, kept when the process is killed and archived by the next start. |
 | `qoh99_agent_protocol` | Wire contract of the remote test agent, without a second machine. |
 | `qoh99_auto_route_smoke` | Two caster pairs with `--rendezvous-only`. It validates a complete content-attested install first, so it needs `QOH99_AUTO_ROUTE_GAME_EXE` set to a full-install `qoh99.exe`. It never launches the game. |
 

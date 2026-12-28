@@ -46,13 +46,8 @@ public:
             && WaitForSingleObject(_issueEvent, 0) == WAIT_OBJECT_0);
     }
 
-    static bool fullLoggingRequested() {
-        char value[16]{};
-        const DWORD n = GetEnvironmentVariableA("QOH99_LOG", value, sizeof(value));
-        return n && n < sizeof(value)
-            && (!lstrcmpiA(value, "1") || !lstrcmpiA(value, "on")
-                || !lstrcmpiA(value, "true"));
-    }
+    static bool fullLoggingRequested() { return requested("1", "on", "true"); }
+    static bool quietRequested() { return requested("0", "off", "false"); }
 
     void printf(const char* fmt, ...) {
         if (!_open) return;
@@ -115,6 +110,12 @@ public:
 private:
     Log() = default;
     ~Log() = default;
+    static bool requested(const char* a, const char* b, const char* c) {
+        char value[16]{};
+        const DWORD n = GetEnvironmentVariableA("QOH99_LOG", value, sizeof(value));
+        return n && n < sizeof(value) && (!lstrcmpiA(value, a)
+            || !lstrcmpiA(value, b) || !lstrcmpiA(value, c));
+    }
     static constexpr size_t kSlots = 1024;
     static constexpr size_t kRecordBytes = 2048;
     struct Record { size_t length = 0; char text[kRecordBytes]{}; };

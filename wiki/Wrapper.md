@@ -416,9 +416,9 @@ The logging code is compiled into every configuration. Whether it writes is deci
 | `0`, `off`, `false` | silent |
 | `1`, `on`, `true` | normal |
 | `2`, `verbose`, `trace` | verbose |
-| unset | bounded in-memory history only, saved on a session issue |
+| unset | normal, written when the session's logs are; the caster turns them on at launch |
 
-`QOH99_LOG=1` enables continuous logging for the whole session.
+`QOH99_LOG` is the switch for the whole session (see [Diagnostics](Diagnostics.md#when-records-reach-disk)). `QOH99_LOG=1` also makes a wrapper that runs without a caster write its log. With `QOH99_LOG=0` the history stays in memory until a session issue.
 
 Destination: `ddraw_wrapper.log` in the session directory when `QOH99_NETPLAY_SESSION_DIR` is set, otherwise beside the wrapper. The file is opened for append. Several processes share one session directory, so the file is never truncated or rotated.
 
