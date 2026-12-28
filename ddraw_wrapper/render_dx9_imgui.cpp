@@ -9958,9 +9958,10 @@ void DrawViewTab(
                     "are held back while training is running.");
                 ImGui::Spacing();
                 DrawTrainingSceneVisibilityControls(status);
-                ImGui::Spacing();
-                DrawTrainingAudioControls(status);
             }
+
+            ImGui::Spacing();
+            DrawTrainingAudioControls(status);
 
             /* the settings block draws its own separator: do not add one here */
             ImGui::Spacing();
@@ -12497,7 +12498,8 @@ TrainingMenuPage DrawTrainingMenuSidebar(bool trainingPresent, bool &advanced)
             "Nothing is disabled by leaving this off.");
     }
 
-    if (trainingPresent)
+    if (trainingPresent || g_presenter.replayTransportStatus != nullptr
+        || g_presenter.spectatorHotkeySink != nullptr)
     {
         if (ImGui::Button("In-game menu"))
         {
@@ -12506,8 +12508,10 @@ TrainingMenuPage DrawTrainingMenuSidebar(bool trainingPresent, bool &advanced)
         if (ImGui::IsItemHovered())
         {
             ImGui::SetTooltip(
-                "Switch back to the in-game training menu.\n"
-                "Its Diagnostics page brings you back here.");
+                trainingPresent
+                    ? "Switch back to the in-game training menu.\n"
+                      "Its Diagnostics page brings you back here."
+                    : "Switch back to the compact in-game playback menu.");
         }
     }
     ImGui::EndChild();
@@ -13500,14 +13504,24 @@ constexpr DWORD kNativeSceneBgRowTag = 0xF060u;
 constexpr DWORD kNativeSceneSpriteMaskRowTag = 0xF061u;
 constexpr DWORD kNativeAudioBgmVolumeRowTag = 0xF062u;
 constexpr DWORD kNativeAudioSeVolumeRowTag = 0xF063u;
+constexpr DWORD kNativePlaybackPauseRowTag = 0xF070u;
+constexpr DWORD kNativePlaybackSpeedRowTag = 0xF071u;
+constexpr DWORD kNativePlaybackStepFwdRowTag = 0xF072u;
+constexpr DWORD kNativePlaybackStepBackRowTag = 0xF073u;
+constexpr DWORD kNativePlaybackRestartRowTag = 0xF074u;
+constexpr DWORD kNativePlaybackHitboxesRowTag = 0xF075u;
+constexpr DWORD kNativePlaybackReplayBarRowTag = 0xF076u;
+constexpr DWORD kNativePlaybackHudSubpageRowTag = 0xF077u;
+constexpr DWORD kNativePlaybackJumpLiveRowTag = 0xF078u;
+constexpr DWORD kNativePlaybackCloseRowTag = 0xF079u;
 constexpr DWORD kNativeSetValueRowTag = 0xF00Bu;
 constexpr DWORD kNativeMeterChargeSideRowTag = 0xF00Eu;
 constexpr DWORD kNativeMeterChargeRateRowTag = 0xF00Fu;
 /* 0xf020, not 0xf010: that base is the trigger-open range and this handler runs first */
 constexpr DWORD kNativeRecoveryTimingRowTag = 0xF020u;
 constexpr DWORD kNativeTriggerSlotRowTag = 0xF100u;
-static_assert(kNativeAudioSeVolumeRowTag < kNativeTriggerSlotRowTag,
-              "native scene tags overlap trigger slots");
+static_assert(kNativePlaybackCloseRowTag < kNativeTriggerSlotRowTag,
+              "native playback tags overlap trigger slots");
 constexpr DWORD kNativeTriggerDelayRowTag = 0xF200u;
 constexpr DWORD kNativeTriggerChanceRowTag = 0xF300u;
 
@@ -16526,6 +16540,503 @@ void NativeMenuPaletteBody(ImDrawList *dl, ImFont *font,
     }
 }
 
+struct NativePlaybackMenuState
+{
+    int row = 0;
+    int scroll = 0;
+    bool hudSubpage = false;
+    bool mouseEngaged = false;
+    float lastMouseX = -1.0f;
+    float lastMouseY = -1.0f;
+};
+
+NativePlaybackMenuState g_playbackMenu;
+
+void NativePlaybackMenuBuildRows(const Qoh99TrainingStatusV1 &status,
+                                 bool isReplay,
+                                 const Qoh99ReplayTransportStatusV2 &replayStatus,
+                                 bool haveReplayStatus,
+                                 NativeMenuPageBuild &out)
+{
+    const bool hudReady = isReplay && TrainingHasNativeHudStatus(status)
+        && status.nativeHudOwner != 0u;
+    if (g_playbackMenu.hudSubpage && hudReady)
+    {
+        out.submenu("Back", "<", true, kNativeMenuBackRowTag,
+                    "Return to playback controls.");
+        out.heading("GAME HUD");
+        const DWORD hudMasks[3] = { status.nativeHudRequestedGlobalMask,
+                                    status.nativeHudRequestedP1Mask,
+                                    status.nativeHudRequestedP2Mask };
+        struct PlaybackHudRow
+        {
+            const char *label;
+            int maskIndex;
+            DWORD bits;
+        };
+        static const PlaybackHudRow kHudRows[] = {
+            {"Elapsed time (bottom)", 0,
+             QOH99_TRAINING_HUD_GLOBAL_BOTTOM_ELAPSED_TIME},
+            {"Round timer (top)", 0,
+             QOH99_TRAINING_HUD_GLOBAL_TOP_ROUND_TIMER},
+            {"FPS counter", 0, QOH99_TRAINING_HUD_GLOBAL_FPS},
+            {"P1 score", 1, QOH99_TRAINING_HUD_PLAYER_SCORE},
+            {"P2 score", 2, QOH99_TRAINING_HUD_PLAYER_SCORE},
+            {"P1 portrait and life", 1,
+             QOH99_TRAINING_HUD_PLAYER_PORTRAIT_LIFE},
+            {"P2 portrait and life", 2,
+             QOH99_TRAINING_HUD_PLAYER_PORTRAIT_LIFE},
+            {"P1 name", 1, QOH99_TRAINING_HUD_PLAYER_NAME},
+            {"P2 name", 2, QOH99_TRAINING_HUD_PLAYER_NAME},
+            {"P1 round wins", 1, QOH99_TRAINING_HUD_PLAYER_ROUND_WINS},
+            {"P2 round wins", 2, QOH99_TRAINING_HUD_PLAYER_ROUND_WINS},
+            {"P1 EX gauge (POWER)", 1, QOH99_TRAINING_HUD_PLAYER_EX},
+            {"P2 EX gauge (POWER)", 2, QOH99_TRAINING_HUD_PLAYER_EX},
+            {"P1 combo readout", 1, QOH99_TRAINING_HUD_PLAYER_COMBO},
+            {"P2 combo readout", 2, QOH99_TRAINING_HUD_PLAYER_COMBO},
+        };
+        for (const PlaybackHudRow &hud : kHudRows)
+        {
+            NativeRow *row = out.push(kNativeRowToggle, hud.label);
+            if (row == nullptr) break;
+            row->value = (hudMasks[hud.maskIndex] & hud.bits) != 0u ? 1 : 0;
+            row->enabled = true;
+            row->command = QOH99_TRAINING_COMMAND_NONE;
+            row->slot = kNativeHudMaskRowTag + static_cast<DWORD>(hud.maskIndex);
+            row->actionValue = hud.bits;
+        }
+        NativeRow *guardRow = out.push(kNativeRowToggle, "Guard gauges (both)");
+        if (guardRow != nullptr)
+        {
+            guardRow->value = ((status.nativeHudRequestedP1Mask
+                                | status.nativeHudRequestedP2Mask)
+                               & QOH99_TRAINING_HUD_PLAYER_GUARD) != 0u ? 1 : 0;
+            guardRow->enabled = true;
+            guardRow->command = QOH99_TRAINING_COMMAND_NONE;
+            guardRow->slot = kNativeHudGuardRowTag;
+        }
+        return;
+    }
+
+    if (isReplay)
+    {
+        out.heading("PLAYBACK");
+        out.submenu("Playback",
+                    haveReplayStatus
+                        ? (replayStatus.paused != 0u ? "Paused" : "Playing")
+                        : "--",
+                    haveReplayStatus, kNativePlaybackPauseRowTag, nullptr);
+        char speedBuf[16] = "--";
+        if (haveReplayStatus)
+            FormatReplaySpeed(speedBuf, sizeof(speedBuf),
+                              replayStatus.speedPermille);
+        out.submenu("Speed", speedBuf, haveReplayStatus,
+                    kNativePlaybackSpeedRowTag, nullptr);
+        out.submenu("Step forward", "Step", haveReplayStatus,
+                    kNativePlaybackStepFwdRowTag, nullptr);
+        out.submenu("Step back", "Back", haveReplayStatus,
+                    kNativePlaybackStepBackRowTag, nullptr);
+        out.submenu("Restart", "Restart", haveReplayStatus,
+                    kNativePlaybackRestartRowTag, nullptr);
+        out.submenu("Hitboxes", "Toggle", haveReplayStatus,
+                    kNativePlaybackHitboxesRowTag, nullptr);
+    }
+    else
+    {
+        const bool haveSink = g_presenter.spectatorHotkeySink != nullptr;
+        out.heading("SPECTATOR");
+        out.submenu("Pause / Resume", "Toggle", haveSink,
+                    kNativePlaybackPauseRowTag, nullptr);
+        out.submenu("Step frame", "Step", haveSink,
+                    kNativePlaybackStepFwdRowTag, nullptr);
+        out.submenu("Normal speed", "1x", haveSink,
+                    kNativePlaybackSpeedRowTag, nullptr);
+        out.submenu("Jump to live", "Skip", haveSink,
+                    kNativePlaybackJumpLiveRowTag, nullptr);
+    }
+
+    out.heading("AUDIO");
+    {
+        const bool audioReady = TrainingHasAudioVolumeStatus(status);
+        static const char *const kAudioVolNames[21] = {
+            "Off", "5%", "10%", "15%", "20%", "25%", "30%",
+            "35%", "40%", "45%", "50%", "55%", "60%", "65%",
+            "70%", "75%", "80%", "85%", "90%", "95%", "100%",
+        };
+        const int bgmCur = static_cast<int>(
+            status.bgmVolume <= 100u ? status.bgmVolume : 100u);
+        const int seCur = static_cast<int>(
+            status.seVolume <= 100u ? status.seVolume : 100u);
+        out.choice("BGM volume", (bgmCur + 2) / 5, kAudioVolNames, 21,
+                   audioReady, QOH99_TRAINING_COMMAND_NONE,
+                   kNativeAudioBgmVolumeRowTag, nullptr);
+        out.choice("SE volume", (seCur + 2) / 5, kAudioVolNames, 21,
+                   audioReady, QOH99_TRAINING_COMMAND_NONE,
+                   kNativeAudioSeVolumeRowTag, nullptr);
+    }
+
+    if (isReplay)
+    {
+        out.heading("DISPLAY");
+        OverlayFilterSettingsEnsure();
+        out.choice("Input viewer",
+                   EFZDX9_Presenter_IsInputDisplayVisible() == FALSE
+                       ? 0 : static_cast<int>(g_inputViewerSideMask & 3u),
+                   kNativeSideChoiceNames, 4, true,
+                   QOH99_TRAINING_COMMAND_NONE, kNativeInputViewerSidesRowTag,
+                   nullptr);
+        out.toggle("Replay bar", g_replayTransportVisible, true,
+                   QOH99_TRAINING_COMMAND_NONE, kNativePlaybackReplayBarRowTag,
+                   nullptr);
+        if (hudReady)
+        {
+            out.submenu("Game HUD", "Open >", true,
+                        kNativePlaybackHudSubpageRowTag, nullptr);
+        }
+    }
+
+    out.heading("MENU");
+    out.submenu("Classic menu", "Switch", true, kNativeMenuStyleRowTag,
+                nullptr);
+    out.submenu("Close", "Close", true, kNativePlaybackCloseRowTag, nullptr);
+}
+
+void NativePlaybackMenuCommitRow(
+    const Qoh99TrainingStatusV1 &status, bool isReplay,
+    const Qoh99ReplayTransportStatusV2 &replayStatus, bool haveReplayStatus,
+    NativeRow &row, int delta, bool activate)
+{
+    if (!row.enabled) return;
+
+    if (row.slot == kNativePlaybackCloseRowTag)
+    {
+        if (!activate) return;
+        g_playbackMenu.hudSubpage = false;
+        g_presenter.menuVisible = false;
+        return;
+    }
+    if (row.slot == kNativeMenuBackRowTag)
+    {
+        if (!activate) return;
+        g_playbackMenu.hudSubpage = false;
+        g_playbackMenu.row = 0;
+        g_playbackMenu.scroll = 0;
+        return;
+    }
+    if (row.slot == kNativePlaybackHudSubpageRowTag)
+    {
+        if (!activate) return;
+        g_playbackMenu.hudSubpage = true;
+        g_playbackMenu.row = 0;
+        g_playbackMenu.scroll = 0;
+        return;
+    }
+    if (row.slot == kNativePlaybackReplayBarRowTag)
+    {
+        g_replayTransportVisible = !g_replayTransportVisible;
+        return;
+    }
+    if (row.slot == kNativePlaybackPauseRowTag)
+    {
+        if (isReplay)
+        {
+            if (haveReplayStatus)
+                ReplayTransportSubmit(replayStatus,
+                                      QOH99_REPLAY_TRANSPORT_TOGGLE_PAUSE);
+        }
+        else if (g_presenter.spectatorHotkeySink != nullptr)
+        {
+            (void)g_presenter.spectatorHotkeySink(
+                QOH99_REPLAY_TRANSPORT_TOGGLE_PAUSE, FALSE,
+                g_presenter.spectatorHotkeyUserData);
+        }
+        return;
+    }
+    if (row.slot == kNativePlaybackSpeedRowTag)
+    {
+        if (isReplay)
+        {
+            if (!haveReplayStatus) return;
+            const DWORD cmd = delta < 0
+                ? QOH99_REPLAY_TRANSPORT_SPEED_SLOWER
+                : QOH99_REPLAY_TRANSPORT_SPEED_FASTER;
+            ReplayTransportSubmit(replayStatus, cmd);
+        }
+        else if (g_presenter.spectatorHotkeySink != nullptr)
+        {
+            (void)g_presenter.spectatorHotkeySink(
+                QOH99_REPLAY_TRANSPORT_SPEED_SLOWER, FALSE,
+                g_presenter.spectatorHotkeyUserData);
+        }
+        return;
+    }
+    if (row.slot == kNativePlaybackStepFwdRowTag)
+    {
+        if (!activate) return;
+        if (isReplay)
+        {
+            if (haveReplayStatus)
+                ReplayTransportSubmit(replayStatus,
+                                      QOH99_REPLAY_TRANSPORT_STEP);
+        }
+        else if (g_presenter.spectatorHotkeySink != nullptr)
+        {
+            (void)g_presenter.spectatorHotkeySink(
+                QOH99_REPLAY_TRANSPORT_STEP, FALSE,
+                g_presenter.spectatorHotkeyUserData);
+        }
+        return;
+    }
+    if (row.slot == kNativePlaybackStepBackRowTag)
+    {
+        if (!activate || !isReplay || !haveReplayStatus) return;
+        ReplayTransportSubmit(replayStatus, QOH99_REPLAY_TRANSPORT_STEP_BACK);
+        return;
+    }
+    if (row.slot == kNativePlaybackRestartRowTag)
+    {
+        if (!activate || !isReplay || !haveReplayStatus) return;
+        ReplayTransportSubmit(replayStatus, QOH99_REPLAY_TRANSPORT_RESTART);
+        return;
+    }
+    if (row.slot == kNativePlaybackHitboxesRowTag)
+    {
+        if (!activate || !isReplay || !haveReplayStatus) return;
+        ReplayTransportSubmit(replayStatus,
+                              QOH99_REPLAY_TOGGLE_COLLISION_DISPLAY);
+        return;
+    }
+    if (row.slot == kNativePlaybackJumpLiveRowTag)
+    {
+        if (!activate || isReplay
+            || g_presenter.spectatorHotkeySink == nullptr)
+        {
+            return;
+        }
+        (void)g_presenter.spectatorHotkeySink(
+            QOH99_REPLAY_TRANSPORT_SPEED_FASTER, FALSE,
+            g_presenter.spectatorHotkeyUserData);
+        return;
+    }
+
+    NativeMenuCommitRow(status, row, delta, activate);
+}
+
+bool DrawNativePlaybackMenu(const EfzDx9PresentParams &params,
+                            const Qoh99TrainingStatusV1 &status,
+                            bool isReplay)
+{
+    ImFont *font = g_trainingPixelFont;
+    if (qi18n::language() != qi18n::Language::English) font = nullptr;
+    if (font == nullptr) font = ImGui::GetFont();
+    if (font == nullptr) return false;
+    if (params.dstW <= 0 || params.dstH <= 0) return false;
+
+    ImDrawList *dl = ImGui::GetForegroundDrawList();
+    if (dl == nullptr) return false;
+
+    Qoh99ReplayTransportStatusV2 replayStatus = {};
+    const bool haveReplayStatus = isReplay && ReplayTransportPoll(replayStatus);
+
+    NativeMenuInput in = NativeMenuReadInput();
+    InterlockedExchange(&g_menuNavigationPending, 0);
+    for (int nav = 0; nav < QOH99_MENU_NAV_COUNT; ++nav)
+    {
+        while (g_menuNavigationCount[nav] > 0)
+        {
+            const LONG cur = g_menuNavigationCount[nav];
+            if (cur <= 0) break;
+            if (InterlockedCompareExchange(&g_menuNavigationCount[nav],
+                                           cur - 1, cur) == cur)
+            {
+                if (nav == QOH99_MENU_NAV_UP) in.up = true;
+                else if (nav == QOH99_MENU_NAV_DOWN) in.down = true;
+                else if (nav == QOH99_MENU_NAV_LEFT) in.left = true;
+                else if (nav == QOH99_MENU_NAV_RIGHT) in.right = true;
+                else if (nav == QOH99_MENU_NAV_CONFIRM) in.commit = true;
+                else if (nav == QOH99_MENU_NAV_BACK) in.back = true;
+                break;
+            }
+        }
+    }
+
+    if (in.back)
+    {
+        if (g_playbackMenu.hudSubpage)
+        {
+            g_playbackMenu.hudSubpage = false;
+            g_playbackMenu.row = 0;
+            g_playbackMenu.scroll = 0;
+        }
+        else
+        {
+            g_presenter.menuVisible = false;
+            return true;
+        }
+    }
+
+    NativeMenuPageBuild playbackBuild;
+    NativePlaybackMenuBuildRows(status, isReplay, replayStatus,
+                                haveReplayStatus, playbackBuild);
+
+    const int firstRow = NativeMenuFirstSelectable(playbackBuild);
+    const int lastRow = NativeMenuLastSelectable(playbackBuild);
+    if (g_playbackMenu.row < 0 || g_playbackMenu.row >= playbackBuild.count
+        || !NativeRowSelectable(playbackBuild.rows[g_playbackMenu.row]))
+    {
+        g_playbackMenu.row = firstRow;
+    }
+
+    if (in.up)
+    {
+        g_playbackMenu.row = g_playbackMenu.row <= firstRow
+            ? lastRow
+            : NativeMenuAdvanceRow(playbackBuild, g_playbackMenu.row, -1);
+    }
+    else if (in.down)
+    {
+        g_playbackMenu.row = g_playbackMenu.row >= lastRow
+            ? firstRow
+            : NativeMenuAdvanceRow(playbackBuild, g_playbackMenu.row, 1);
+    }
+
+    const ImVec2 mousePos = ImGui::GetIO().MousePos;
+    const bool mouseMoved =
+        mousePos.x != g_playbackMenu.lastMouseX
+        || mousePos.y != g_playbackMenu.lastMouseY;
+    g_playbackMenu.lastMouseX = mousePos.x;
+    g_playbackMenu.lastMouseY = mousePos.y;
+    const bool keyboardUsed = in.up || in.down || in.left || in.right
+        || in.commit || in.back;
+    const bool mouseClicked = ImGui::IsMouseClicked(ImGuiMouseButton_Left);
+    if (keyboardUsed) g_playbackMenu.mouseEngaged = false;
+    if (mouseMoved || mouseClicked) g_playbackMenu.mouseEngaged = true;
+    const bool mouseActive = g_playbackMenu.mouseEngaged;
+
+    const float frameW = static_cast<float>(params.dstW);
+    const float frameH = static_cast<float>(params.dstH);
+    const float frameX = static_cast<float>(params.dstX);
+    const float frameY = static_cast<float>(params.dstY);
+    float scale = std::floor(frameH / 300.0f);
+    if (scale < 1.0f) scale = 1.0f;
+    if (scale > 5.0f) scale = 5.0f;
+
+    NativeMenuMetrics m;
+    m.fontSize = 13.0f * scale;
+    m.lineHeight = std::floor(m.fontSize * 1.24f);
+    m.pad = std::floor(4.0f * scale);
+    m.tabGap = 0.0f;
+    m.tabLines = 0;
+
+    float panelW = std::floor(frameW * 0.48f);
+    const float minW = std::floor(frameW * 0.44f);
+    if (panelW < minW) panelW = minW;
+    if (panelW > frameW - m.pad * 2.0f) panelW = frameW - m.pad * 2.0f;
+
+    const float panelX = frameX + std::floor(frameW * 0.03f);
+    const float panelY = frameY + std::floor(frameH * 0.08f);
+    const float maxPanelH = std::floor(frameH * 0.78f);
+    const float chromeH = m.pad * 2.0f + m.lineHeight + m.pad + m.lineHeight;
+    int maxVisibleRows =
+        static_cast<int>(std::floor((maxPanelH - chromeH) / m.lineHeight));
+    if (maxVisibleRows < 4) maxVisibleRows = 4;
+    const int visibleRows =
+        playbackBuild.count < maxVisibleRows ? playbackBuild.count : maxVisibleRows;
+    const float panelH = chromeH + m.lineHeight * static_cast<float>(visibleRows);
+
+    m.panelMin = ImVec2(panelX, panelY);
+    m.panelMax = ImVec2(panelX + panelW, panelY + panelH);
+
+    // no full-screen dimming: playback keeps running unobstructed behind the panel
+    dl->AddRectFilled(m.panelMin, m.panelMax, NativeMenuStyle::kPanel);
+    float borderThickness = std::floor(m.fontSize / 13.0f);
+    if (borderThickness < 1.0f) borderThickness = 1.0f;
+    dl->AddRect(m.panelMin, m.panelMax, NativeMenuStyle::kBorder, 0.0f, 0,
+                borderThickness);
+
+    dl->PushClipRect(ImVec2(m.panelMin.x + 1.0f, m.panelMin.y + 1.0f),
+                     ImVec2(m.panelMax.x - 1.0f, m.panelMax.y - 1.0f), true);
+
+    const float contentX = m.panelMin.x + m.pad * 2.0f;
+    const float contentW = (m.panelMax.x - m.pad * 2.0f) - contentX;
+    float y = m.panelMin.y + m.pad;
+
+    const char *title = isReplay
+        ? (g_playbackMenu.hudSubpage
+               ? "REPLAY  >  GAME HUD"
+               : (haveReplayStatus && replayStatus.paused != 0u
+                      ? "REPLAY  (PAUSED)"
+                      : "REPLAY  (LIVE)"))
+        : "SPECTATOR";
+    NativeMenuText(dl, font, m.fontSize, ImVec2(contentX, y),
+                   NativeMenuStyle::kText, title);
+    y += m.lineHeight;
+    dl->AddLine(ImVec2(contentX, std::floor(y)),
+                ImVec2(contentX + contentW, std::floor(y)),
+                NativeMenuStyle::kBorderInner, 1.0f);
+    y += m.pad;
+
+    if (g_playbackMenu.row < g_playbackMenu.scroll)
+        g_playbackMenu.scroll = g_playbackMenu.row;
+    else if (g_playbackMenu.row >= g_playbackMenu.scroll + visibleRows)
+        g_playbackMenu.scroll = g_playbackMenu.row - visibleRows + 1;
+    const int maxScroll =
+        playbackBuild.count > visibleRows ? playbackBuild.count - visibleRows : 0;
+    if (g_playbackMenu.scroll > maxScroll) g_playbackMenu.scroll = maxScroll;
+    if (g_playbackMenu.scroll < 0) g_playbackMenu.scroll = 0;
+
+    int mouseRow = -1;
+    for (int i = 0; i < visibleRows; ++i)
+    {
+        const int rowIndex = g_playbackMenu.scroll + i;
+        if (rowIndex >= playbackBuild.count) break;
+        const NativeRow &row = playbackBuild.rows[rowIndex];
+        const float rowY = y + m.lineHeight * static_cast<float>(i);
+        if (mouseActive && NativeRowSelectable(row) && mousePos.y >= rowY
+            && mousePos.y < rowY + m.lineHeight && mousePos.x >= contentX
+            && mousePos.x <= contentX + contentW)
+        {
+            mouseRow = rowIndex;
+        }
+        NativeMenuDrawRow(dl, font, m, row, ImVec2(contentX, rowY), contentW,
+                          rowIndex == g_playbackMenu.row);
+    }
+    if (mouseRow >= 0) g_playbackMenu.row = mouseRow;
+
+    const float footerY = m.panelMax.y - m.pad - m.lineHeight * 0.95f;
+    dl->AddLine(ImVec2(contentX, std::floor(footerY - 2.0f)),
+                ImVec2(contentX + contentW, std::floor(footerY - 2.0f)),
+                NativeMenuStyle::kBorderInner, 1.0f);
+    const char *legend = g_playbackMenu.scroll > 0 || g_playbackMenu.scroll < maxScroll
+        ? "Up/Dn Left/Rt Enter Backspace  ^/v"
+        : "Up/Dn Left/Rt Enter Backspace";
+    NativeMenuText(dl, font, m.fontSize, ImVec2(contentX, footerY),
+                   NativeMenuStyle::kTextDim, legend);
+    dl->PopClipRect();
+
+    const bool clicked = mouseClicked && mouseActive;
+    if (g_playbackMenu.row >= 0 && g_playbackMenu.row < playbackBuild.count)
+    {
+        NativeRow &row = playbackBuild.rows[g_playbackMenu.row];
+        if (in.left)
+        {
+            NativePlaybackMenuCommitRow(status, isReplay, replayStatus,
+                                        haveReplayStatus, row, -1, false);
+        }
+        else if (in.right)
+        {
+            NativePlaybackMenuCommitRow(status, isReplay, replayStatus,
+                                        haveReplayStatus, row, 1, false);
+        }
+        else if (in.commit || (mouseRow == g_playbackMenu.row && clicked))
+        {
+            NativePlaybackMenuCommitRow(status, isReplay, replayStatus,
+                                        haveReplayStatus, row, 0, true);
+        }
+    }
+    return true;
+}
+
 bool DrawNativeTrainingMenu(const EfzDx9PresentParams &params,
                             const Qoh99TrainingStatusV1 &status)
 {
@@ -17103,6 +17614,18 @@ void BuildDebugMenu(const EfzDx9PresentParams &params)
     if (trainingPresent && TrainingMenuUseNativeStyle())
     {
         if (DrawNativeTrainingMenu(params, training))
+        {
+            SyncTrainingMenuCapture();
+            return;
+        }
+    }
+    const bool replayActive = g_presenter.replayTransportStatus != nullptr;
+    const bool spectatorActive =
+        !replayActive && g_presenter.spectatorHotkeySink != nullptr;
+    if (!trainingPresent && (replayActive || spectatorActive)
+        && TrainingMenuUseNativeStyle())
+    {
+        if (DrawNativePlaybackMenu(params, training, replayActive))
         {
             SyncTrainingMenuCapture();
             return;
@@ -17865,6 +18388,11 @@ extern "C" void EFZDX9_Presenter_ToggleMenu(void)
     }
     g_menuCaptureSyncPending = false;
     SyncTrainingMenuCapture();
+}
+
+extern "C" BOOL EFZDX9_Presenter_HasSpectatorHotkeySink(void)
+{
+    return g_presenter.spectatorHotkeySink != nullptr ? TRUE : FALSE;
 }
 
 extern "C" void EFZDX9_Presenter_ToggleInputDisplay(void)

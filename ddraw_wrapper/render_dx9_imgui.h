@@ -1654,6 +1654,7 @@ void EFZDX9_Presenter_RecordGdiPresentation(
 void EFZDX9_Presenter_SetActive(BOOL active);
 void EFZDX9_Presenter_Shutdown(void);
 void EFZDX9_Presenter_ToggleMenu(void);
+BOOL EFZDX9_Presenter_HasSpectatorHotkeySink(void);
 void EFZDX9_Presenter_ToggleInputDisplay(void);
 BOOL EFZDX9_Presenter_IsInputDisplayVisible(void);
 enum Qoh99ReplayDisplayFlags {

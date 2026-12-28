@@ -1171,19 +1171,30 @@ TEST(TrainingConfigSaveAndUiProviderPreserveOwnershipBoundaries) {
 
     const std::string replayHud = sourceSlice(
         runtime, "static void trainingReplayNativeHudTick()",
-        "\nstatic void trainingOuterTick()");
+        "\nstatic void trainingSpectatorOverlayTick()");
     CHECK(!replayHud.empty());
     CHECK(replayHud.find("trainingPublishNativeHudOnlyStatus();")
           != std::string::npos);
     CHECK(replayHud.find("trainingPublishStatus();") == std::string::npos);
-    CHECK(replayHud.find("!= TrainingCommandKind::SetNativeHudMask")
-          != std::string::npos);
-    CHECK(replayHud.find("CommandAckResult::RejectedUnavailable")
+    CHECK(replayHud.find("trainingApplyPresentationOnlyCommand(command, true)")
           != std::string::npos);
     CHECK(replayHud.find("trainingOuterTick") == std::string::npos);
     CHECK(replayHud.find("trainingCaptureSnapshot") == std::string::npos);
     CHECK(replayHud.find("trainingApplyCommand") == std::string::npos);
     CHECK(replayHud.find("trainingDrainCommands") == std::string::npos);
+
+    const std::string presCmd = sourceSlice(
+        runtime, "static void trainingApplyPresentationOnlyCommand(",
+        "\nstatic void trainingReplayNativeHudTick()");
+    CHECK(!presCmd.empty());
+    CHECK(presCmd.find("TrainingCommandKind::SetBgmVolume")
+          != std::string::npos);
+    CHECK(presCmd.find("TrainingCommandKind::SetSeVolume")
+          != std::string::npos);
+    CHECK(presCmd.find("TrainingCommandKind::SetNativeHudMask")
+          != std::string::npos);
+    CHECK(presCmd.find("CommandAckResult::RejectedUnavailable")
+          != std::string::npos);
 
     CHECK(!hooks.empty());
     CHECK(hooks.find("else trainingReplayNativeHudTick();")
@@ -9266,6 +9277,31 @@ TEST(TrainingAudioVolumePolicyAndDesyncSafety) {
     CHECK(setLive.find("wr32(0x4A7494u, 255u)") != std::string::npos);
     CHECK(setLive.find("callNativeBgmPreservingFpu") != std::string::npos);
     CHECK(setLive.find("g_mode != RunMode::Netplay") != std::string::npos);
-    CHECK(setLive.find("g_mode != RunMode::Spectator") != std::string::npos);
-    CHECK(setLive.find("g_mode != RunMode::Replay") != std::string::npos);
+    CHECK(setLive.find("forbidsNativeAudio()") != std::string::npos);
+    CHECK(setLive.find("AudioTickDisposition::PhysicalFlush") != std::string::npos);
+
+    const std::string runtime =
+        readWorkspaceSource("src/training/TrainingGameIntegration.inl");
+    const std::string hudOnly = sourceSlice(
+        runtime, "static void trainingPublishNativeHudOnlyStatus()", "\n}");
+    CHECK(!hudOnly.empty());
+    CHECK(hudOnly.find("status.bgmVolume") != std::string::npos);
+    CHECK(hudOnly.find("status.seVolume") != std::string::npos);
+    CHECK(runtime.find("static void trainingSpectatorOverlayTick()")
+          != std::string::npos);
+    CHECK(runtime.find("if (g_mode == RunMode::Spectator)")
+          != std::string::npos);
+
+    const std::string ddrawC = readWorkspaceSource("ddraw_wrapper/ddraw.c");
+    CHECK(ddrawC.find("EFZDX9_Presenter_HasSpectatorHotkeySink()")
+          != std::string::npos);
+    const std::string wrapper =
+        readWorkspaceSource("ddraw_wrapper/render_dx9_imgui.cpp");
+    const std::string playbackMenu = sourceSlice(
+        wrapper, "bool DrawNativePlaybackMenu(", "\nbool DrawNativeTrainingMenu(");
+    CHECK(!playbackMenu.empty());
+    CHECK(playbackMenu.find("NativeMenuStyle::kScrim") == std::string::npos);
+    const std::string buildMenu = sourceSlice(
+        wrapper, "void BuildDebugMenu(", "\nbool IsInputMessage(");
+    CHECK(buildMenu.find("DrawNativePlaybackMenu(") != std::string::npos);
 }

@@ -41,7 +41,7 @@ This is a layer choice and never a visibility gate. "Background" is relative to 
 
 A deferred capture handshake runs at the top of every present, whether or not a frame is drawn. Closing the menu releases training's hold on the player's controls; a device that never comes back must not leave the game uncontrollable.
 
-The menu toggle is offered offline only. The wrapper gates it on the netplay runtime not owning network pacing.
+The menu toggle is offered offline, during replay playback, and while spectating (via `EFZDX9_Presenter_HasSpectatorHotkeySink`). Live player-vs-player netplay stays gated on the netplay runtime not owning network pacing.
 
 ### Fonts
 
@@ -365,6 +365,15 @@ Three old tab functions (session, settings, testing) are defined and never calle
 A second view over the same status snapshot and the same command enqueue as the classic menu. There is no second copy of runtime state, so the two menus cannot disagree. Where a control is gated, both use the same readiness check.
 
 It replaces the classic menu for training only. `[Overlay] MenuStyle` selects it: 0 classic, 1 native-style, default 1. The getter and setter share one cache. If it declines to draw (no pixel font yet, or no game rectangle), the classic menu is drawn.
+
+## Compact playback menu (Replay and Spectator)
+
+When `MenuStyle` is 1 during replay playback or spectating, the overlay-menu key opens a compact floating panel (`DrawNativePlaybackMenu`) anchored top-left of the game rectangle with no full-screen scrim so playback stays unobstructed and never pauses.
+
+- **Replay:** play/pause, speed, step forward/back, restart, hitboxes, BGM/SE volume (5% steps), input viewer sides, replay bar visibility, a Game HUD toggle sub-page, switch to the Classic menu, and close.
+- **Spectator:** pause/resume, step frame, normal speed (1x), jump to live, BGM/SE volume (5% steps), switch to the Classic menu, and close.
+- The backend accepts only presentation commands (`SetBgmVolume`, `SetSeVolume`, and in Replay `SetNativeHudMask`) through `trainingApplyPresentationOnlyCommand`; every simulation command is rejected.
+- `Backspace` leaves the Game HUD sub-page or closes the panel. Switching to the Classic menu is reversible through its `In-game menu` button.
 
 ### Look
 

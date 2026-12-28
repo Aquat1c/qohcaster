@@ -3325,7 +3325,8 @@ static BOOL wrapper_dispatch_hotkey(
         return TRUE;
     }
     if (wrapper_hotkey_matches(WRAPPER_HOTKEY_TOGGLE_MENU, dik)) {
-        if (firstPress && !qoh99_netplay_owns_network_pacing()) {
+        if (firstPress && (!qoh99_netplay_owns_network_pacing()
+                           || EFZDX9_Presenter_HasSpectatorHotkeySink())) {
             EFZDX9_Presenter_ToggleMenu();
             apply_cursor_visibility(TRUE);
             SetCursor(LoadCursor(NULL, IDC_ARROW));

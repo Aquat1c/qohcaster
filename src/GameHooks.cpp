@@ -22736,19 +22736,36 @@ void setAudioVolumesLive(uint8_t musicVolume, uint8_t soundVolume,
     const uint8_t nextSound = qgame::clampAudioVolume(soundVolume);
     g_musicVolume = nextMusic;
     g_soundVolume = nextSound;
-    // unmuting offline starts the suppressed track directly; never touch online/replay BGM streams
+    // never reload live netplay bgm mid-match: sub_46FBC0 sleeps 100ms
     if (prevMusic == 0u && nextMusic > 0u
         && g_bgmSuppressedAtZero
-        && g_mode != RunMode::Netplay
-        && g_mode != RunMode::Spectator
-        && g_mode != RunMode::Replay) {
+        && g_mode != RunMode::Netplay) {
         const uint32_t trackId = rd32(0x4A7494u);
         const int flags = g_bgmSuppressedFlags;
-        g_bgmSuppressedAtZero = false;
-        if (trackId <= 254u) {
-            // sub_46FBC0 skips loading the wav when dword_4A7494 already equals trackId
-            wr32(0x4A7494u, 255u);
-            (void)callNativeBgmPreservingFpu(static_cast<int>(trackId), flags);
+        if (g_audioV2Enabled && deterministicAudioRoleActive()) {
+            qaudio::QohAudioRuntime& audio = qaudio::runtime();
+            if (!audio.forbidsNativeAudio()) {
+                g_bgmSuppressedAtZero = false;
+                if (trackId <= 254u) {
+                    const qaudio::AudioTickDisposition saved =
+                        audio.disposition();
+                    audio.setDisposition(
+                        qaudio::AudioTickDisposition::PhysicalFlush);
+                    // sub_46FBC0 skips loading the wav when dword_4A7494 already equals trackId
+                    wr32(0x4A7494u, 255u);
+                    (void)callNativeBgmPreservingFpu(
+                        static_cast<int>(trackId), flags);
+                    audio.setDisposition(saved);
+                }
+            }
+        } else {
+            g_bgmSuppressedAtZero = false;
+            if (trackId <= 254u) {
+                // sub_46FBC0 skips loading the wav when dword_4A7494 already equals trackId
+                wr32(0x4A7494u, 255u);
+                (void)callNativeBgmPreservingFpu(
+                    static_cast<int>(trackId), flags);
+            }
         }
     }
     netAudioVolumeSweep();

@@ -10299,6 +10299,10 @@ static void trainingPublishNativeHudOnlyStatus() {
                               &status.nativeHudUnavailableGlobalMask,
                               &status.nativeHudUnavailableP1Mask,
                               &status.nativeHudUnavailableP2Mask);
+    uint8_t bgmVol = 100u, seVol = 100u;
+    qoh99::getAudioVolumes(bgmVol, seVol);
+    status.bgmVolume = bgmVol;
+    status.seVolume = seVol;
     g_trainingStatusPublisher.publish(status);
 }
 
@@ -12111,7 +12115,56 @@ static void trainingStateProbeTick() {
     }
 }
 
-// replay refuses every command but the hud mask: a reset or load would mutate a recorded timeline
+static void trainingApplyPresentationOnlyCommand(
+    const TrainingCommandV1& command, bool allowNativeHud) {
+    const TrainingCommandKind kind =
+        static_cast<TrainingCommandKind>(command.commandKind);
+    if (kind == TrainingCommandKind::SetBgmVolume) {
+        uint8_t curBgm = 100u, curSe = 100u;
+        qoh99::getAudioVolumes(curBgm, curSe);
+        qoh99::setAudioVolumesLive(static_cast<uint8_t>(command.value),
+                                   curSe, true);
+        trainingAcknowledgeCommand(command, CommandAckResult::Applied);
+        return;
+    }
+    if (kind == TrainingCommandKind::SetSeVolume) {
+        uint8_t curBgm = 100u, curSe = 100u;
+        qoh99::getAudioVolumes(curBgm, curSe);
+        qoh99::setAudioVolumesLive(curBgm,
+                                   static_cast<uint8_t>(command.value), true);
+        trainingAcknowledgeCommand(command, CommandAckResult::Applied);
+        return;
+    }
+    if (!allowNativeHud || kind != TrainingCommandKind::SetNativeHudMask) {
+        trainingAcknowledgeCommand(
+            command, CommandAckResult::RejectedUnavailable,
+            allowNativeHud
+                ? "only audio volume and native HUD are controllable during replay playback"
+                : "only audio volume is controllable while spectating");
+        return;
+    }
+    uint32_t owner = 0u, globalMask = 0u, p1 = 0u, p2 = 0u;
+    getModularNativeHudRequested(&owner, &globalMask, &p1, &p2);
+    uint32_t next[3] = {globalMask, p1, p2};
+    if (command.slotOrSetting > 2u) {
+        trainingAcknowledgeCommand(
+            command, CommandAckResult::RejectedInvalidSetting);
+        return;
+    }
+    next[command.slotOrSetting] = command.value;
+    const bool applied =
+        setModularNativeHudTrainingMasks(next[0], next[1], next[2]);
+    trainingAcknowledgeCommand(
+        command,
+        applied ? CommandAckResult::Applied
+                : CommandAckResult::RejectedInvalidSetting);
+    if (applied) {
+        QLOG("[native-hud] replay mask %u <- %08X",
+             command.slotOrSetting, command.value);
+    }
+}
+
+// replay refuses simulation commands: a reset or load would mutate a recorded timeline
 static void trainingReplayNativeHudTick() {
     trainingTryRegisterUi( true);
     trainingPublishNativeHudOnlyStatus();
@@ -12121,37 +12174,30 @@ static void trainingReplayNativeHudTick() {
          count < kTrainingCommandsPerStep
               && g_trainingCommands.tryDequeue(command);
          ++count) {
-        if (static_cast<TrainingCommandKind>(command.commandKind)
-                != TrainingCommandKind::SetNativeHudMask) {
-            trainingAcknowledgeCommand(
-                command, CommandAckResult::RejectedUnavailable,
-                "only the native HUD is controllable during replay playback");
-            continue;
-        }
-        uint32_t owner = 0u, globalMask = 0u, p1 = 0u, p2 = 0u;
-        getModularNativeHudRequested(&owner, &globalMask, &p1, &p2);
-        uint32_t next[3] = {globalMask, p1, p2};
-        if (command.slotOrSetting > 2u) {
-            trainingAcknowledgeCommand(
-                command, CommandAckResult::RejectedInvalidSetting);
-            continue;
-        }
-        next[command.slotOrSetting] = command.value;
-        const bool applied =
-            setModularNativeHudTrainingMasks(next[0], next[1], next[2]);
-        trainingAcknowledgeCommand(
-            command,
-            applied ? CommandAckResult::Applied
-                    : CommandAckResult::RejectedInvalidSetting);
-        if (applied) {
-            QLOG("[native-hud] replay mask %u <- %08X",
-                 command.slotOrSetting, command.value);
-        }
+        trainingApplyPresentationOnlyCommand(command, true);
+    }
+}
+
+static void trainingSpectatorOverlayTick() {
+    spectatorTryRegisterHotkeySink(GetTickCount64());
+    trainingTryRegisterUi(true);
+    trainingPublishNativeHudOnlyStatus();
+
+    TrainingCommandV1 command{};
+    for (uint32_t count = 0;
+         count < kTrainingCommandsPerStep
+              && g_trainingCommands.tryDequeue(command);
+         ++count) {
+        trainingApplyPresentationOnlyCommand(command, false);
     }
 }
 
 static void trainingOuterTick() {
     trainingStateProbeTick();
+    if (g_mode == RunMode::Spectator) {
+        trainingSpectatorOverlayTick();
+        return;
+    }
     if (!g_trainingLaunchRequested) return;
     if (qgame::directBootOfflineFailed()
         && !g_trainingMutationFailed) {
